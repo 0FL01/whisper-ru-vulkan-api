@@ -1,0 +1,29 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# ---------------------------------------------------------------------------
+# System packages — only what llama.cpp Vulkan server needs
+# ---------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git cmake ninja-build build-essential pkg-config ca-certificates \
+        curl libcurl4-openssl-dev \
+        vulkan-tools mesa-vulkan-drivers libvulkan-dev glslc \
+        spirv-headers glslang-tools \
+        libglvnd0 libegl1 libgl1 libglx0 libdrm2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# llama.cpp (Vulkan backend)
+# ---------------------------------------------------------------------------
+RUN git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp
+
+RUN cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -G Ninja \
+        -DGGML_VULKAN=1 \
+        -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /opt/llama.cpp/build -j "$(nproc)"
+
+RUN ln -s /opt/llama.cpp/build/bin/llama-server /usr/local/bin/llama-server \
+    && ln -s /opt/llama.cpp/build/bin/llama-cli     /usr/local/bin/llama-cli
+
+WORKDIR /app
