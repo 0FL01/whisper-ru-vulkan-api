@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+HF_MODEL_ID="${HF_MODEL_ID:-dvislobokov/whisper-large-v3-turbo-russian}"
+HF_LOCAL_DIR="${HF_LOCAL_DIR:-/models/hf/dvislobokov__whisper-large-v3-turbo-russian}"
+CONVERT_TMP_DIR="${CONVERT_TMP_DIR:-/models/convert-tmp}"
+GGML_F16="${GGML_F16:-/models/ggml-large-v3-turbo-russian-f16.bin}"
+GGML_Q5="${GGML_Q5:-/models/ggml-large-v3-turbo-russian-q5_k.bin}"
+QUANT_TYPE="${QUANT_TYPE:-q5_k}"
+
+# ---------------------------------------------------------------------------
+# Idempotency: if quantized model already exists, nothing to do
+# ---------------------------------------------------------------------------
+if [ -s "$GGML_Q5" ]; then
+    echo "Quantized model already exists: $GGML_Q5"
+    ls -lh "$GGML_Q5"
+    echo "OK: GGML quantized model is ready."
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Step 1: Download HuggingFace model
+# ---------------------------------------------------------------------------
+if [ ! -d "$HF_LOCAL_DIR" ] || [ -z "$(ls -A "$HF_LOCAL_DIR" 2>/dev/null)" ]; then
+    echo "Downloading $HF_MODEL_ID → $HF_LOCAL_DIR …"
+    python3 -c "
+import os, sys
+from huggingface_hub import snapshot_download
+
+token = os.environ.get('HF_TOKEN')
+try:
+    snapshot_download(
+        '$HF_MODEL_ID',
+        local_dir='$HF_LOCAL_DIR',
+        token=token,
+    )
+except Exception as e:
+    print(f'FATAL: snapshot_download failed: {e}', file=sys.stderr)
+    sys.exit(1)
+"
+else
+    echo "HuggingFace model already present: $HF_LOCAL_DIR"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 2: Verify required files
+# ---------------------------------------------------------------------------
+echo "Verifying downloaded model files …"
+MISSING=0
+for f in config.json vocab.json tokenizer.json; do
+    if [ ! -f "$HF_LOCAL_DIR/$f" ]; then
+        echo "  MISSING: $f" >&2
+        MISSING=1
+    else
+        echo "  OK: $f"
+    fi
+done
+
+# Check for safetensors weights
+SAFETENSORS_FOUND=0
+for f in "$HF_LOCAL_DIR"/model.safetensors "$HF_LOCAL_DIR"/model-*.safetensors; do
+    if [ -f "$f" ]; then
+        echo "  OK: $(basename "$f")"
+        SAFETENSORS_FOUND=1
+    fi
+done
+if [ "$SAFETENSORS_FOUND" -eq 0 ]; then
+    echo "  FATAL: no safetensors weight files found in $HF_LOCAL_DIR" >&2
+    exit 1
+fi
+
+# added_tokens.json — whisper.cpp convert script requires it
+if [ ! -f "$HF_LOCAL_DIR/added_tokens.json" ]; then
+    echo "  Creating empty added_tokens.json"
+    echo '{}' > "$HF_LOCAL_DIR/added_tokens.json"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 3: Convert to GGML (float16)
+# ---------------------------------------------------------------------------
+if [ ! -s "$GGML_F16" ]; then
+    echo "Converting HuggingFace model → GGML f16 …"
+    rm -rf "$CONVERT_TMP_DIR"
+    mkdir -p "$CONVERT_TMP_DIR"
+
+    python3 /opt/whisper.cpp/models/convert-h5-to-ggml.py \
+        "$HF_LOCAL_DIR" \
+        /opt/openai-whisper \
+        "$CONVERT_TMP_DIR"
+
+    if [ ! -s "$CONVERT_TMP_DIR/ggml-model.bin" ]; then
+        echo "FATAL: conversion produced no output (ggml-model.bin missing or empty)" >&2
+        exit 1
+    fi
+
+    mv "$CONVERT_TMP_DIR/ggml-model.bin" "$GGML_F16"
+    rm -rf "$CONVERT_TMP_DIR"
+    echo "F16 GGML: $GGML_F16"
+else
+    echo "F16 GGML already exists: $GGML_F16"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 4: Quantize
+# ---------------------------------------------------------------------------
+if [ ! -s "$GGML_Q5" ]; then
+    echo "Quantizing ($QUANT_TYPE): $GGML_F16 → $GGML_Q5 …"
+    whisper-quantize "$GGML_F16" "$GGML_Q5" "$QUANT_TYPE"
+
+    if [ ! -s "$GGML_Q5" ]; then
+        echo "FATAL: quantize produced no output" >&2
+        exit 1
+    fi
+else
+    echo "Quantized model already exists: $GGML_Q5"
+fi
+
+# ---------------------------------------------------------------------------
+# Done
+# ---------------------------------------------------------------------------
+echo ""
+echo "Model files:"
+ls -lh "$GGML_F16" "$GGML_Q5"
+echo ""
+echo "OK: GGML quantized model is ready."

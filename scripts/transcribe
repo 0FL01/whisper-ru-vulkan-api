@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+MODEL="${MODEL:-/models/ggml-large-v3-turbo-russian-q5_k.bin}"
+
+if [ $# -lt 1 ]; then
+    echo "Usage: transcribe <audio-file>"
+    echo ""
+    echo "Example:"
+    echo "  docker compose run --rm whisper-api transcribe /audio/input.mp3"
+    exit 1
+fi
+
+INPUT="$1"
+
+# ---------------------------------------------------------------------------
+# Pre-flight checks
+# ---------------------------------------------------------------------------
+if [ ! -s "$MODEL" ]; then
+    echo "Model not found: $MODEL"
+    echo "Run:"
+    echo "  docker compose run --rm whisper-api prepare-model"
+    exit 1
+fi
+
+if [ ! -f "$INPUT" ]; then
+    echo "Input file not found: $INPUT"
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Prepare
+# ---------------------------------------------------------------------------
+BASENAME="$(basename "$INPUT")"
+BASENAME="${BASENAME%.*}"                        # strip extension
+TMP_WAV="$(mktemp /tmp/whisper-input-XXXXXX.wav)"
+trap 'rm -f "$TMP_WAV"' EXIT
+
+echo "Converting $INPUT → 16 kHz mono WAV …"
+ffmpeg -hide_banner -loglevel error -y \
+    -i "$INPUT" \
+    -ar 16000 \
+    -ac 1 \
+    -c:a pcm_s16le \
+    "$TMP_WAV"
+
+echo "Running whisper-cli …"
+whisper-cli \
+    -m "$MODEL" \
+    -f "$TMP_WAV" \
+    -l ru \
+    -otxt \
+    -osrt \
+    -of "/out/$BASENAME" \
+    2>&1 | tee "/out/$BASENAME.log"
+
+# ---------------------------------------------------------------------------
+# Vulkan sanity check
+# ---------------------------------------------------------------------------
+if grep -qiE 'vulkan|ggml_vulkan|radv|AMD Radeon' "/out/$BASENAME.log"; then
+    echo ""
+    echo "Vulkan backend detected in log."
+else
+    echo ""
+    echo "WARNING: Vulkan markers were not found in whisper-cli log."
+    echo "Check whether GPU backend was actually used."
+fi
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+echo ""
+echo "Output files:"
+ls -lh /out/"$BASENAME"*

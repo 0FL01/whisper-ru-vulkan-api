@@ -1,0 +1,27 @@
+services:
+  whisper-api:
+    image: local/whisper-vulkan-rx780m:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    devices:
+      - /dev/dri:/dev/dri
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - ./models:/models
+      - ./audio:/audio:ro
+      - ./out:/out
+      - ./.cache/huggingface:/root/.cache/huggingface
+    environment:
+      HF_HOME: /root/.cache/huggingface
+      XDG_CACHE_HOME: /root/.cache
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/radeon_icd.json
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/radeon_icd.json
+      MODEL: /models/ggml-large-v3-turbo-russian-q5_k.bin
+      LANGUAGE: ru
+      THREADS: "16"
+    security_opt:
+      - label=disable
+    restart: unless-stopped
+    command: ["start-api"]

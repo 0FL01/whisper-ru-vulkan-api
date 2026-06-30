@@ -1,0 +1,13 @@
+# Heavy / generated artifacts
+.cache/
+models/
+audio/*
+out/*
+!audio/.gitkeep
+!out/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/

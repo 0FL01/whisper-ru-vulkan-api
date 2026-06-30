@@ -1,0 +1,8 @@
+models/
+audio/
+out/
+.cache/
+.git/
+.smoke/
+README.md
+.gitignore

@@ -1,0 +1,80 @@
+# Project: whisper-ru
+
+ASR (Automatic Speech Recognition) API server for OpenCode — provides Russian-language
+speech-to-text for dictating prompts to LLM agents. Runs `dvislobokov/whisper-large-v3-turbo-russian`
+via whisper.cpp with Vulkan GPU acceleration on AMD Radeon 780M, exposed through an
+OpenAI-compatible HTTP API on `127.0.0.1:8001`.
+
+Tech stack: Python 3.12 / FastAPI (proxy) · C++ whisper.cpp (inference, Vulkan backend) ·
+Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quantized model
+
+## Workspace Overview
+
+- `server.py` — FastAPI proxy: OpenAI-compatible `/v1/*` + Nemotron-style `/asr` endpoints. Owns zero model logic, forwards to internal whisper-server.
+- `Dockerfile` — Single-image build: apt deps → whisper.cpp (Vulkan+FFmpeg) → Python deps → scripts → CMD `start-api`.
+- `docker-compose.yml` — One service `whisper-api`, port `127.0.0.1:8001:8001`, `/dev/dri` passthrough, model volume.
+- `scripts/start-api` — Entrypoint: launches whisper-server (bg, 127.0.0.1:8080) + uvicorn (fg, 0.0.0.0:8001), signal handling.
+- `scripts/prepare-model` — Idempotent HF download → GGML conversion → Q5_K quantization.
+- `scripts/check-vulkan` — Verifies Vulkan device is visible inside container.
+- `scripts/measure-rtf` — Benchmarks RTF (real-time factor) on a given audio file.
+- `scripts/transcribe` — CLI transcription via whisper-cli with ffmpeg preprocessing.
+- `.smoke/smoke.sh` — 10 endpoint tests against a running server.
+- `requirements-server.txt` — FastAPI/uvicorn/httpx/python-multipart.
+
+## Where To Look
+
+- `server.py` — All API surface. Start here for any endpoint, VAD param, or response-format change.
+- `scripts/start-api` — Process lifecycle, whisper-server flags (`--convert`, `--vad-model`).
+- `Dockerfile` — Build order, system deps, Vulkan ICD path, VAD model location.
+- `docker-compose.yml` — Runtime env vars, volumes, device passthrough.
+
+## Architectural Invariants
+
+- **Single container, two processes.** whisper-server (internal 127.0.0.1:8080) + uvicorn proxy (exposed 0.0.0.0:8001). Never split into separate services — confirmed 130 MiB RAM vs 329 MiB for two containers.
+- **Proxy owns no model logic.** `server.py` only translates HTTP contracts and forwards to whisper-server `POST /inference`. No inference code in Python.
+- **Model files are NOT in the image.** They live in `./models/` (mounted volume). `prepare-model` generates them idempotently.
+- **Vulkan only.** No ROCm/HIP, no CUDA, no `--gpus all`. GPU access via `/dev/dri` device passthrough. VK_ICD_FILENAMES must point to `radeon_icd.json` (not `radeon_icd.x86_64.json` on Ubuntu 24.04).
+- **VAD is opt-in per-request.** Model loads at startup (`--vad-model` flag), but VAD only runs when client sends `vad=true` (form field or `X-VAD` header).
+- **API bound to localhost only.** `127.0.0.1:8001` on host — no external exposure. This is a dictation backend for local agents, not a public service.
+- **Q5_K is the default quant.** Benchmarked 35% faster RTF (0.059 vs 0.091) than Q5_0 with same quality.
+
+## Key Subsystems
+
+### API Proxy (`server.py`)
+
+- Endpoints: `GET /health`, `GET /health/upstream`, `POST /asr`, `POST /asr/raw`, `GET /v1/models`, `POST /v1/audio/transcriptions`
+- VAD params: `vad`, `vad_threshold`, `vad_min_silence_duration_ms` — form fields for `/asr`+`/v1`, headers (`X-VAD*`) for `/asr/raw`
+- OpenAI error envelope on `/v1/*` (status, error.type, error.message, error.code)
+- `_proxy_inference()` is the single chokepoint — all endpoints funnel through it to whisper-server
+- When changing: ensure VAD params forwarded on all 3 transcription endpoints; verify smoke tests pass
+
+### whisper-server (internal)
+
+- Binary: `whisper-server` (whisper.cpp v1.9.1), symlinked to `/usr/local/bin/`
+- Flags: `--host 127.0.0.1 --port 8080 -m <model> -l ru -t <threads> --convert --tmp-dir /tmp --vad-model <vad>`
+- `--convert` enables ffmpeg transcoding of any audio format → 16kHz WAV internally
+- API: `GET /health`, `POST /inference` (multipart, field `file`)
+
+### Model Pipeline (`scripts/prepare-model`)
+
+- HuggingFace → PyTorch → GGML F16 → Q5_K quantized
+- One-time CPU PyTorch install (conversion only, never used for inference)
+- Output: `models/ggml-large-v3-turbo-russian-q5_k.bin` (548 MB)
+- Idempotent: skips steps if output exists
+
+## Development Practices
+
+- Build image: `docker compose build`
+- Start server: `docker compose up -d`
+- Health check: `curl http://127.0.0.1:8001/health`
+- Smoke tests: `bash .smoke/smoke.sh http://127.0.0.1:8001`
+- Prepare model (first run): `docker compose run --rm whisper-api prepare-model`
+- Check Vulkan: `docker compose run --rm whisper-api check-vulkan`
+- Measure RTF: `docker compose run --rm whisper-api measure-rtf /audio/sample.wav`
+- CLI transcribe: `docker compose run --rm whisper-api transcribe /audio/sample.wav`
+- Stop: `docker compose down`
+- No host-side Python/Node — all runs inside Docker.
+
+## Where To Find Details
+
+- `README.md` — Full API docs (Russian), VAD parameter reference, dictation use-case architecture, troubleshooting, acceptance criteria.
