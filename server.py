@@ -113,7 +113,7 @@ async def _proxy_inference(
     response_format: str = "verbose_json",
     language: str = DEFAULT_LANGUAGE,
     temperature: float = 0.0,
-    vad: bool = False,
+    vad: bool = True,
     vad_threshold: float | None = None,
     vad_min_silence_duration_ms: int | None = None,
     vad_min_speech_duration_ms: int | None = None,
@@ -129,9 +129,16 @@ async def _proxy_inference(
         "temperature": str(temperature),
     }
 
-    # VAD params — only included when explicitly requested
+    # VAD is an explicit proxy-owned contract: default-on for non-speech
+    # filtering, request-level opt-out with vad=false.
+    data["vad"] = "true" if vad else "false"
     if vad:
-        data["vad"] = "true"
+        if response_format == "verbose_json":
+            # whisper-server tries to derive language probabilities for
+            # verbose_json even when VAD leaves zero speech samples, which
+            # returns 500. The proxy already sends an explicit language, so do
+            # not request unstable auto-detect metadata on VAD-filtered audio.
+            data["no_language_probabilities"] = "true"
         if vad_threshold is not None:
             data["vad_threshold"] = str(vad_threshold)
         if vad_min_silence_duration_ms is not None:
@@ -211,13 +218,15 @@ async def health_upstream():
 @app.post("/asr")
 async def asr(
     file: UploadFile = File(...),
-    vad: bool = Form(False),
+    vad: bool = Form(True),
     vad_threshold: float | None = Form(None),
     vad_min_silence_duration_ms: int | None = Form(None),
+    vad_min_speech_duration_ms: int | None = Form(None),
+    vad_speech_pad_ms: int | None = Form(None),
 ):
     """Recognize speech from uploaded audio (any ffmpeg-decodable format).
 
-    VAD params (optional): vad=true enables Silero VAD for speech segmentation.
+    VAD is enabled by default; pass vad=false to run raw Whisper decoding.
     Returns: {"text": "...", "segments": [{start, end, text}]}
     """
     data = await file.read()
@@ -230,6 +239,8 @@ async def asr(
         vad=vad,
         vad_threshold=vad_threshold,
         vad_min_silence_duration_ms=vad_min_silence_duration_ms,
+        vad_min_speech_duration_ms=vad_min_speech_duration_ms,
+        vad_speech_pad_ms=vad_speech_pad_ms,
     )
 
     if resp.status_code != 200:
@@ -252,9 +263,11 @@ async def _transcribe_raw_pcm(
     channels: int,
     sample_width: int,
     *,
-    vad: bool = False,
+    vad: bool = True,
     vad_threshold: float | None = None,
     vad_min_silence_ms: int | None = None,
+    vad_min_speech_ms: int | None = None,
+    vad_speech_pad_ms: int | None = None,
 ) -> dict:
     """Transcribe raw PCM bytes via whisper-server.
 
@@ -274,6 +287,8 @@ async def _transcribe_raw_pcm(
         vad=vad,
         vad_threshold=vad_threshold,
         vad_min_silence_duration_ms=vad_min_silence_ms,
+        vad_min_speech_duration_ms=vad_min_speech_ms,
+        vad_speech_pad_ms=vad_speech_pad_ms,
     )
 
     if resp.status_code != 200:
@@ -295,14 +310,16 @@ async def asr_raw(
     x_sample_rate: int = Header(16000, alias="X-Sample-Rate"),
     x_channels: int = Header(1, alias="X-Channels"),
     x_sample_width: int = Header(2, alias="X-Sample-Width"),
-    x_vad: bool = Header(False, alias="X-VAD"),
+    x_vad: bool = Header(True, alias="X-VAD"),
     x_vad_threshold: float | None = Header(None, alias="X-VAD-Threshold"),
     x_vad_min_silence_ms: int | None = Header(None, alias="X-VAD-Min-Silence-MS"),
+    x_vad_min_speech_ms: int | None = Header(None, alias="X-VAD-Min-Speech-MS"),
+    x_vad_speech_pad_ms: int | None = Header(None, alias="X-VAD-Speech-Pad-MS"),
 ):
     """Recognize speech from raw PCM bytes.
 
     Headers: X-Sample-Rate, X-Channels, X-Sample-Width (required),
-             X-VAD=true, X-VAD-Threshold, X-VAD-Min-Silence-MS (optional).
+             X-VAD=false disables default VAD; X-VAD-* tunes segmentation.
     Returns: {"text": "...", "segments": [{start, end, text}]}
     """
     pcm_data = await request.body()
@@ -311,6 +328,8 @@ async def asr_raw(
         vad=x_vad,
         vad_threshold=x_vad_threshold,
         vad_min_silence_ms=x_vad_min_silence_ms,
+        vad_min_speech_ms=x_vad_min_speech_ms,
+        vad_speech_pad_ms=x_vad_speech_pad_ms,
     )
 
 # ─── OpenAI-compatible endpoints ──────────────────────────────────────
@@ -335,15 +354,18 @@ async def openai_transcriptions(
     model: str | None = Form(None),
     response_format: str = Form("json"),
     language: str = Form("ru"),
-    vad: bool = Form(False),
+    vad: bool = Form(True),
     vad_threshold: float | None = Form(None),
     vad_min_silence_duration_ms: int | None = Form(None),
+    vad_min_speech_duration_ms: int | None = Form(None),
+    vad_speech_pad_ms: int | None = Form(None),
 ):
     """OpenAI-compatible transcription endpoint.
 
     response_format: json → {"text":"..."}, verbose_json → {"text":"...", "segments":[...]},
                      text → plain text body.
-    VAD params (non-standard extension): vad=true enables Silero VAD.
+    VAD is a non-standard extension and is enabled by default; pass vad=false
+    to run raw Whisper decoding.
     """
     if file is None:
         raise OpenAIAPIError(
@@ -377,6 +399,8 @@ async def openai_transcriptions(
             vad=vad,
             vad_threshold=vad_threshold,
             vad_min_silence_duration_ms=vad_min_silence_duration_ms,
+            vad_min_speech_duration_ms=vad_min_speech_duration_ms,
+            vad_speech_pad_ms=vad_speech_pad_ms,
         )
     except httpx.ConnectError:
         raise OpenAIAPIError(502, "Upstream whisper-server unreachable", type="server_error")

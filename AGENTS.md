@@ -35,7 +35,7 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 - **No LLM post-processing runtime.** Dictation returns raw ASR output only; llama.cpp/Gemma normalization was removed because tests showed it hurts prompt quality.
 - **Model files are NOT in the image.** They live in `./models/` (mounted volume). `prepare-model` generates whisper models idempotently.
 - **Vulkan only.** No ROCm/HIP, no CUDA, no `--gpus all`. GPU access via `/dev/dri` device passthrough. VK_ICD_FILENAMES must point to `radeon_icd.json` (not `radeon_icd.x86_64.json` on Ubuntu 24.04).
-- **VAD is opt-in per-request.** Model loads at startup (`--vad-model` flag), but VAD only runs when client sends `vad=true` (form field or `X-VAD` header).
+- **VAD is default-on per transcription request.** Model loads at startup (`--vad-model` flag); the proxy explicitly forwards `vad=true` unless the client sends `vad=false` / `X-VAD: false`. Do not enable whisper-server's global `--vad` default — use proxy-owned per-request forwarding.
 - **API bound to localhost only.** `127.0.0.1:8001` on host — no external exposure. This is a dictation backend for local agents, not a public service.
 - **Q5_K is the default quant.** Benchmarked 35% faster RTF (0.059 vs 0.091) than Q5_0 with same quality.
 
@@ -44,7 +44,7 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 ### API Proxy (`server.py`)
 
 - Endpoints: `GET /health`, `GET /health/upstream`, `POST /asr`, `POST /asr/raw`, `GET /v1/models`, `POST /v1/audio/transcriptions`
-- VAD params: `vad`, `vad_threshold`, `vad_min_silence_duration_ms` — form fields for `/asr`+`/v1`, headers (`X-VAD*`) for `/asr/raw`
+- VAD params: `vad`, `vad_threshold`, `vad_min_silence_duration_ms`, `vad_min_speech_duration_ms`, `vad_speech_pad_ms` — form fields for `/asr`+`/v1`, headers (`X-VAD*`) for `/asr/raw`
 - OpenAI error envelope on `/v1/*` (status, error.type, error.message, error.code)
 - `_proxy_inference()` is the single chokepoint — all transcription endpoints funnel through it to whisper-server
 - `_transcribe_raw_pcm()` handles `/asr/raw` PCM contract, size check, WAV conversion, and VAD forwarding

@@ -23,12 +23,12 @@ echo "2. GET /health/upstream"
 resp=$(curl -sf "$BASE/health/upstream" || echo "ERROR")
 if echo "$resp" | grep -q '"ok"'; then ok "upstream=ok"; else fail "upstream: $resp"; fi
 
-# 3. POST /asr (test.wav — sine wave, expect empty/minimal text)
+# 3. POST /asr (test.wav — sine wave, default VAD should filter it)
 echo "3. POST /asr (test.wav)"
 resp=$(curl -sf -F "file=@$DIR/test.wav" "$BASE/asr" || echo "ERROR")
-has_text=$(echo "$resp" | python3 -c "import sys,json; print('text' in json.load(sys.stdin))" 2>/dev/null || echo "")
-has_segs=$(echo "$resp" | python3 -c "import sys,json; print('segments' in json.load(sys.stdin))" 2>/dev/null || echo "")
-if [ "$has_text" = "True" ] && [ "$has_segs" = "True" ]; then ok "asr: has text+segments"; else fail "asr: $resp"; fi
+text=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('text', ''))" 2>/dev/null || echo "__ERROR__")
+seg_count=$(echo "$resp" | python3 -c "import sys,json; print(len(json.load(sys.stdin).get('segments', [])))" 2>/dev/null || echo "__ERROR__")
+if [ "$text" = "" ] && [ "$seg_count" = "0" ]; then ok "asr: VAD filtered non-speech"; else fail "asr: $resp"; fi
 
 # 4. POST /asr/raw (silence.pcm, 16kHz mono 16-bit)
 echo "4. POST /asr/raw (silence.pcm)"
@@ -38,8 +38,9 @@ resp=$(curl -sf "$BASE/asr/raw" \
   -H "X-Channels: 1" \
   -H "X-Sample-Width: 2" \
   --data-binary "@$DIR/silence.pcm" || echo "ERROR")
-has_segs=$(echo "$resp" | python3 -c "import sys,json; print('segments' in json.load(sys.stdin))" 2>/dev/null || echo "")
-if [ "$has_segs" = "True" ]; then ok "asr/raw: has segments field"; else fail "asr/raw: $resp"; fi
+text=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('text', ''))" 2>/dev/null || echo "__ERROR__")
+seg_count=$(echo "$resp" | python3 -c "import sys,json; print(len(json.load(sys.stdin).get('segments', [])))" 2>/dev/null || echo "__ERROR__")
+if [ "$text" = "" ] && [ "$seg_count" = "0" ]; then ok "asr/raw: VAD filtered silence"; else fail "asr/raw: $resp"; fi
 
 # 5. GET /v1/models
 echo "5. GET /v1/models"
@@ -50,19 +51,21 @@ if echo "$model_id" | grep -qi "whisper"; then ok "v1/models: id=$model_id"; els
 # 6a. POST /v1/audio/transcriptions (json)
 echo "6a. POST /v1/audio/transcriptions (json)"
 resp=$(curl -sf -F "file=@$DIR/test.wav" -F "response_format=json" "$BASE/v1/audio/transcriptions" || echo "ERROR")
-has_text=$(echo "$resp" | python3 -c "import sys,json; print('text' in json.load(sys.stdin))" 2>/dev/null || echo "")
-if [ "$has_text" = "True" ]; then ok "v1/json: has text"; else fail "v1/json: $resp"; fi
+text=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('text', '__MISSING__'))" 2>/dev/null || echo "__ERROR__")
+if [ "$text" = "" ]; then ok "v1/json: VAD filtered non-speech"; else fail "v1/json: $resp"; fi
 
 # 6b. POST /v1/audio/transcriptions (verbose_json)
 echo "6b. POST /v1/audio/transcriptions (verbose_json)"
 resp=$(curl -sf -F "file=@$DIR/test.wav" -F "response_format=verbose_json" "$BASE/v1/audio/transcriptions" || echo "ERROR")
-has_segs=$(echo "$resp" | python3 -c "import sys,json; d=json.load(sys.stdin); print('segments' in d and len(d['segments'])>=0)" 2>/dev/null || echo "")
-if [ "$has_segs" = "True" ]; then ok "v1/verbose_json: valid"; else fail "v1/verbose_json: $resp"; fi
+seg_count=$(echo "$resp" | python3 -c "import sys,json; print(len(json.load(sys.stdin).get('segments', [])))" 2>/dev/null || echo "__ERROR__")
+if [ "$seg_count" = "0" ]; then ok "v1/verbose_json: VAD filtered non-speech"; else fail "v1/verbose_json: $resp"; fi
 
 # 6c. POST /v1/audio/transcriptions (text)
 echo "6c. POST /v1/audio/transcriptions (text)"
-resp=$(curl -sf -F "file=@$DIR/test.wav" -F "response_format=text" "$BASE/v1/audio/transcriptions" || echo "ERROR")
-if [ -n "$resp" ] && [ "$resp" != "ERROR" ]; then ok "v1/text: len=${#resp}"; else fail "v1/text: empty"; fi
+meta=$(curl -sS -o /dev/null -w "%{http_code} %{size_download}" -F "file=@$DIR/test.wav" -F "response_format=text" "$BASE/v1/audio/transcriptions")
+code=${meta%% *}
+size=${meta##* }
+if [ "$code" = "200" ] && [ "$size" = "0" ]; then ok "v1/text: VAD filtered non-speech"; else fail "v1/text: http=$code size=$size"; fi
 
 # 7. Error: wrong model id → 400 + OpenAI envelope
 echo "7. Error: wrong model id"

@@ -109,10 +109,10 @@ curl -F "file=@audio.mp3" http://127.0.0.1:8001/asr
 # → {"text":"Привет, мир!","segments":[{"start":0.0,"end":1.2,"text":"Привет, мир!"}]}
 ```
 
-С VAD (фильтрация неречевых участков):
+VAD включен по умолчанию. Параметры можно настроить per-request:
 
 ```bash
-curl -F "file=@audio.mp3" -F "vad=true" -F "vad_min_silence_duration_ms=500" \
+curl -F "file=@audio.mp3" -F "vad_min_silence_duration_ms=500" \
   http://127.0.0.1:8001/asr
 ```
 
@@ -128,7 +128,7 @@ curl http://127.0.0.1:8001/asr/raw \
 # → {"text":"...","segments":[...]}
 ```
 
-С VAD (через заголовки):
+VAD включен по умолчанию. Параметры задаются заголовками:
 
 ```bash
 curl http://127.0.0.1:8001/asr/raw \
@@ -136,7 +136,6 @@ curl http://127.0.0.1:8001/asr/raw \
   -H "X-Sample-Rate: 16000" \
   -H "X-Channels: 1" \
   -H "X-Sample-Width: 2" \
-  -H "X-VAD: true" \
   -H "X-VAD-Min-Silence-MS: 500" \
   --data-binary "@audio.pcm"
 ```
@@ -175,17 +174,20 @@ curl -F "file=@audio.mp3" -F "response_format=text" \
 | `model` | string | ID модели (опционально, по умолчанию `whisper-large-v3-turbo-russian`) |
 | `language` | string | `ru`, `en`, `auto` (по умолчанию `ru`) |
 | `response_format` | string | `json`, `verbose_json`, `text` |
-| `vad` | bool | Включить Silero VAD (фильтрация неречевых участков) |
+| `vad` | bool | Включить/выключить Silero VAD (по умолчанию `true`; `false` = raw Whisper) |
 | `vad_threshold` | float | Чувствительность VAD 0–1 (по умолчанию 0.5, ниже = чувствительнее) |
 | `vad_min_silence_duration_ms` | int | Мин. тишина для разбиения сегментов (мс, по умолчанию 100) |
+| `vad_min_speech_duration_ms` | int | Мин. длительность речи (мс, по умолчанию 250) |
+| `vad_speech_pad_ms` | int | Паддинг вокруг речи (мс, по умолчанию 30) |
 
 ---
 
 ## VAD (Voice Activity Detection)
 
-Сервер включает **Silero VAD v6.2.0** для детекции речи в аудио. VAD активируется
-per-request — модель загружается при старте, но не применяется, если клиент не
-запросил `vad=true`.
+Сервер включает **Silero VAD v6.2.0** для детекции речи в аудио. VAD применяется
+по умолчанию на всех transcription endpoint'ах, чтобы неречевой ввод не попадал
+в Whisper decoder и не превращался в hallucination вроде `Продолжение следует...`.
+Для отладки raw Whisper можно явно передать `vad=false` / `X-VAD: false`.
 
 ### Что даёт VAD
 
@@ -199,14 +201,15 @@ per-request — модель загружается при старте, но н
 
 | Параметр | Где | По умолчанию | Описание |
 |----------|-----|-------------|----------|
-| `vad` | form-data / header | `false` | Включить VAD |
+| `vad` | form-data / header | `true` | Включить VAD (`false` = raw Whisper) |
 | `vad_threshold` | form-data / header | `0.5` | Чувствительность (0–1, ниже = чувствительнее) |
 | `vad_min_silence_duration_ms` | form-data / header | `100` | Мин. тишина для разбиения (мс) |
 | `vad_min_speech_duration_ms` | form-data / header | `250` | Мин. длительность речи (мс) |
 | `vad_speech_pad_ms` | form-data / header | `30` | Паддинг вокруг речи (мс) |
 
 Для `/asr` и `/v1/audio/transcriptions` параметры передаются как form-data поля.
-Для `/asr/raw` — как HTTP-заголовки (`X-VAD`, `X-VAD-Threshold`, `X-VAD-Min-Silence-MS`).
+Для `/asr/raw` — как HTTP-заголовки (`X-VAD`, `X-VAD-Threshold`,
+`X-VAD-Min-Silence-MS`, `X-VAD-Min-Speech-MS`, `X-VAD-Speech-Pad-MS`).
 
 ---
 
@@ -222,7 +225,7 @@ Client (browser/app)
   • client-side VAD: детектит тишину → конец фразы
   ↓
 POST /asr/raw  (raw PCM, 16kHz mono s16le)
-  + X-VAD: true  (server-side VAD для очистки)
+  + server-side VAD по умолчанию
   ↓
 Whisper транскрибирует (q5_k, RTF 0.059 → 60с аудио за 3.5с)
   ↓
@@ -235,7 +238,7 @@ Whisper транскрибирует (q5_k, RTF 0.059 → 60с аудио за 3
    Без этого клиент не знает, когда отправлять аудио. Реализуется на клиенте
    (WebRTC VAD, Silero WASM, или energy-based).
 
-2. **Server-side VAD** (опциональный, `vad=true`) — очищает аудио внутри сервера:
+2. **Server-side VAD** (включен по умолчанию, `vad=false` отключает) — очищает аудио внутри сервера:
    обрезает тишину, разбивает на сегменты, фильтрует неречевые участки.
 
 **Рекомендуемые параметры для диктовки:**
@@ -246,7 +249,6 @@ curl http://127.0.0.1:8001/asr/raw \
   -H "X-Sample-Rate: 16000" \
   -H "X-Channels: 1" \
   -H "X-Sample-Width: 2" \
-  -H "X-VAD: true" \
   -H "X-VAD-Min-Silence-MS: 500" \
   --data-binary "@utterance.pcm"
 ```
