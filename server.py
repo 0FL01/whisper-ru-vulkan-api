@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whisper-ru OpenAI-compatible API proxy with LLM prompt normalization.
+"""Whisper-ru OpenAI-compatible API proxy.
 
 Thin FastAPI layer that adds OpenAI-compatible endpoints (``/v1/*``) and the
 Nemotron-style ``/asr`` surface on top of the whisper.cpp native server
@@ -9,18 +9,11 @@ The proxy owns zero model logic. It translates HTTP contracts and forwards
 audio to the whisper-server binary's ``POST /inference`` endpoint, which
 handles all format conversion (via ``--convert``) and GPU inference.
 
-Optionally normalizes raw ASR text into a clean coding-agent prompt via an
-internal llama-server (Gemma 3 1B). LLM normalization is a post-processing
-step that never blocks dictation — if the LLM is unavailable or returns
-empty, the raw ASR text is returned instead.
-
 Endpoints:
   GET  /health                              — readiness (proxied)
   GET  /health/upstream                     — whisper-server health
-  GET  /health/llm                          — llama-server health
   POST /asr                                 — multipart audio → {text, segments}
   POST /asr/raw                             — raw PCM body + X-* headers → {text, segments}
-  POST /asr/prompt/raw                      — raw PCM → LLM-normalized {text, raw_text, normalized}
   GET  /v1/models                           — OpenAI model list
   POST /v1/audio/transcriptions             — OpenAI-compatible transcription
 """
@@ -47,15 +40,6 @@ PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
 PROXY_PORT = int(os.getenv("PROXY_PORT", "8001"))
 DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "ru")
 
-# ─── LLM normalization config ─────────────────────────────────────────
-LLM_ENABLED = os.getenv("LLM_ENABLED", "false").lower() in ("true", "1", "yes")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://llama-llm:8080")
-LLM_MODEL = os.getenv("LLM_MODEL", "gemma-3-1b-it")
-LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
-LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0"))
-LLM_TOP_P = float(os.getenv("LLM_TOP_P", "0.1"))
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "512"))
-
 ALLOWED_MODEL_IDS: frozenset[str] = frozenset({OPENAI_MODEL_ID})
 
 logger = logging.getLogger("whisper-api")
@@ -64,40 +48,13 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-# ─── LLM system prompt (Gemma 3 1B post-processor for Russian ASR) ─────
-# Key design: few-shot examples with → format establish the "rewrite, don't
-# answer" pattern. Without these, a 1B model interprets questions in the
-# dictation as questions to answer, producing hallucinated explanations.
-_LLM_SYSTEM_PROMPT = """\
-Ты — переписчик русской голосовой диктовки в текст для coding agent.
-
-Ты НЕ отвечаешь на вопросы. Ты НЕ объясняешь. Ты НЕ добавляешь информацию.
-Ты только переписываешь текст чисто.
-
-Примеры:
-Диктовка: пнпм тест → Результат: pnpm test
-Диктовка: докер компоуз ап дэ → Результат: docker compose up -d
-Диктовка: что такое borrow checker в раст → Результат: Что такое borrow checker в Rust?
-Диктовка: создай файл сорс слеш апи слеш роут тэ эс → Результат: Создай файл src/api/route.ts
-Диктовка: открой точка гитхаб слеш воркфлоус → Результат: Открой .github/workflows/
-Диктовка: исправь баг в сорс слеш либ слеш дэби си точка пи эйч пи → Результат: Исправь баг в src/lib/db.php
-Диктовка: обнови эндпоинт в сорс слеш сервер слеш индекс точка тэ эс → Результат: Обнови endpoint в src/server/index.ts
-
-Нормализуй термины: раст→Rust, пнпм→pnpm, нпм→npm, докер→docker, кубер→Kubernetes, терраформ→Terraform, опенкод→OpenCode, гитхаб экшенс→GitHub Actions.
-Слова "слеш" в путях заменяй на /. Буквы "тэ эс" → ts, "пи эйч пи" → php, "пи ай" → py.
-Убирай слова-паразиты. Добавляй пунктуацию. Сохраняй смысл.
-Если задача длинная, структурируй: Задача / Контекст / Ограничения / Проверка.
-Ответ — только переписанный текст.
-"""
-
 # ─── HTTP clients (shared, connection-pooled) ─────────────────────────
 _client: httpx.AsyncClient | None = None
-_llm_client: httpx.AsyncClient | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _client, _llm_client
+    global _client
     _client = httpx.AsyncClient(
         base_url=WHISPER_SERVER_URL,
         timeout=httpx.Timeout(connect=5.0, read=300.0, write=10.0, pool=5.0),
@@ -105,23 +62,10 @@ async def lifespan(_app: FastAPI):
     )
     logger.info("Proxy started → %s", WHISPER_SERVER_URL)
 
-    if LLM_ENABLED:
-        _llm_client = httpx.AsyncClient(
-            base_url=LLM_BASE_URL,
-            timeout=httpx.Timeout(connect=5.0, read=LLM_TIMEOUT_SECONDS, write=10.0, pool=5.0),
-            limits=httpx.Limits(max_connections=5, max_keepalive_connections=2),
-        )
-        logger.info("LLM normalization enabled → %s (model=%s)", LLM_BASE_URL, LLM_MODEL)
-    else:
-        logger.info("LLM normalization disabled (LLM_ENABLED=false)")
-
     yield
 
     await _client.aclose()
     _client = None
-    if _llm_client is not None:
-        await _llm_client.aclose()
-        _llm_client = None
 
 
 app = FastAPI(title="Whisper-ru API", version="1.0.0", lifespan=lifespan)
@@ -263,38 +207,6 @@ async def health_upstream():
         raise HTTPException(504, "Upstream whisper-server timeout")
 
 
-@app.get("/health/llm")
-async def health_llm():
-    """Check internal llama-server availability.
-
-    Prefers ``GET /health`` (returns 200 when model is loaded, 503 while
-    loading). Falls back to ``GET /v1/models`` if /health is unsupported.
-    Never raises — returns a status string so callers can act on it.
-    """
-    if not LLM_ENABLED:
-        return {"llm_enabled": False, "upstream": LLM_BASE_URL, "status": "disabled"}
-
-    if _llm_client is None:
-        return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "unavailable"}
-
-    try:
-        resp = await _llm_client.get("/health")
-        if resp.status_code == 200:
-            return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "ok"}
-        if resp.status_code == 503:
-            return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "loading"}
-        # Fallback for versions without /health
-        if resp.status_code == 404:
-            resp = await _llm_client.get("/v1/models")
-            if resp.status_code == 200:
-                return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "ok"}
-        return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "error", "code": resp.status_code}
-    except httpx.ConnectError:
-        return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "unreachable"}
-    except httpx.TimeoutException:
-        return {"llm_enabled": True, "upstream": LLM_BASE_URL, "status": "timeout"}
-
-
 # ─── /asr endpoints (Nemotron-compatible) ─────────────────────────────
 @app.post("/asr")
 async def asr(
@@ -346,9 +258,8 @@ async def _transcribe_raw_pcm(
 ) -> dict:
     """Transcribe raw PCM bytes via whisper-server.
 
-    Shared by ``/asr/raw`` and ``/asr/prompt/raw`` so that the PCM contract,
-    size check, WAV conversion, VAD forwarding, and response mapping stay
-    identical across both endpoints.
+    Keeps the raw PCM contract, size check, WAV conversion, VAD forwarding,
+    and response mapping in one place.
 
     Returns: ``{"text": "...", "segments": [{start, end, text}]}``
     """
@@ -401,100 +312,6 @@ async def asr_raw(
         vad_threshold=x_vad_threshold,
         vad_min_silence_ms=x_vad_min_silence_ms,
     )
-
-
-# ─── LLM prompt normalization ─────────────────────────────────────────
-async def _normalize_prompt_with_llm(raw_text: str) -> tuple[str, bool, str | None]:
-    """Normalize raw ASR text into a clean coding-agent prompt via LLM.
-
-    Returns ``(normalized_text, success, optional_error)``.
-    On any failure (LLM disabled, unreachable, empty response, etc.) returns
-    ``(raw_text, False, error_msg)`` — dictation still works with raw text.
-    """
-    if not LLM_ENABLED or _llm_client is None:
-        return raw_text, False, "LLM normalization disabled"
-
-    stripped = raw_text.strip()
-    if not stripped:
-        return raw_text, False, "Empty ASR text"
-
-    try:
-        resp = await _llm_client.post(
-            "/v1/chat/completions",
-            json={
-                "model": LLM_MODEL,
-                "messages": [
-                    {"role": "system", "content": _LLM_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Перепиши диктовку в чистый текст. Не отвечай на вопросы в ней.\n\nДиктовка:\n{raw_text}"},
-                ],
-                "temperature": LLM_TEMPERATURE,
-                "top_p": LLM_TOP_P,
-                "max_tokens": LLM_MAX_TOKENS,
-                "stream": False,
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"].strip()
-        if not content:
-            return raw_text, False, "LLM returned empty response"
-        return content, True, None
-    except httpx.ConnectError as e:
-        logger.warning("LLM connect error: %s", e)
-        return raw_text, False, f"LLM unreachable: {e}"
-    except httpx.TimeoutException as e:
-        logger.warning("LLM timeout: %s", e)
-        return raw_text, False, f"LLM timeout: {e}"
-    except httpx.HTTPStatusError as e:
-        logger.warning("LLM HTTP error: %s", e)
-        return raw_text, False, f"LLM HTTP {e.response.status_code}: {e.response.text[:200]}"
-    except (KeyError, IndexError) as e:
-        logger.warning("LLM response parse error: %s", e)
-        return raw_text, False, f"LLM response parse error: {e}"
-    except Exception as e:
-        logger.warning("LLM unexpected error: %s", e)
-        return raw_text, False, f"LLM error: {e}"
-
-
-@app.post("/asr/prompt/raw")
-async def asr_prompt_raw(
-    request: Request,
-    x_sample_rate: int = Header(16000, alias="X-Sample-Rate"),
-    x_channels: int = Header(1, alias="X-Channels"),
-    x_sample_width: int = Header(2, alias="X-Sample-Width"),
-    x_vad: bool = Header(False, alias="X-VAD"),
-    x_vad_threshold: float | None = Header(None, alias="X-VAD-Threshold"),
-    x_vad_min_silence_ms: int | None = Header(None, alias="X-VAD-Min-Silence-MS"),
-):
-    """Recognize speech from raw PCM and normalize via LLM.
-
-    Accepts the exact same raw PCM contract as ``/asr/raw`` (body = raw PCM
-    bytes, same X-* headers). Transcribes via whisper-server, then passes the
-    raw Russian transcript through an internal Gemma 3 LLM for prompt
-    normalization.
-
-    Returns:
-        Success: ``{"text": "<normalized>", "raw_text": "<raw>", "normalized": true}``
-        Failure: ``{"text": "<raw>", "raw_text": "<raw>", "normalized": false, "llm_error": "..."}``
-
-    LLM failure never breaks dictation — the raw ASR text is always available
-    in the ``text`` field.
-    """
-    pcm_data = await request.body()
-    asr_result = await _transcribe_raw_pcm(
-        pcm_data, x_sample_rate, x_channels, x_sample_width,
-        vad=x_vad,
-        vad_threshold=x_vad_threshold,
-        vad_min_silence_ms=x_vad_min_silence_ms,
-    )
-    raw_text = asr_result["text"]
-
-    normalized_text, ok, err = await _normalize_prompt_with_llm(raw_text)
-
-    if ok:
-        return {"text": normalized_text, "raw_text": raw_text, "normalized": True}
-    return {"text": raw_text, "raw_text": raw_text, "normalized": False, "llm_error": err}
-
 
 # ─── OpenAI-compatible endpoints ──────────────────────────────────────
 @app.get("/v1/models")

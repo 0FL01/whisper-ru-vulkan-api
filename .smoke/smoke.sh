@@ -74,39 +74,6 @@ echo "8. Error: wrong response_format"
 code=$(curl -s -o /dev/null -w "%{http_code}" -F "file=@$DIR/test.wav" -F "response_format=xml" "$BASE/v1/audio/transcriptions")
 if [ "$code" = "400" ]; then ok "wrong format → 400"; else fail "wrong format → $code"; fi
 
-# ─── LLM prompt-normalization tests ─────────────────────────────────────
-# These require the llama-llm service to be running alongside whisper-api.
-
-# 9. GET /health/llm — check llama-server health
-echo "9. GET /health/llm"
-resp=$(curl -sf "$BASE/health/llm" || echo "ERROR")
-has_fields=$(echo "$resp" | python3 -c "import sys,json; d=json.load(sys.stdin); print('llm_enabled' in d and 'status' in d and 'upstream' in d)" 2>/dev/null || echo "")
-if [ "$has_fields" = "True" ]; then ok "health/llm: has llm_enabled+status+upstream"; else fail "health/llm: $resp"; fi
-
-# 10. POST /asr/prompt/raw — same PCM contract as /asr/raw, returns {text, raw_text, normalized}
-echo "10. POST /asr/prompt/raw (silence.pcm)"
-resp=$(curl -sf "$BASE/asr/prompt/raw" \
-  -H "Content-Type: application/octet-stream" \
-  -H "X-Sample-Rate: 16000" \
-  -H "X-Channels: 1" \
-  -H "X-Sample-Width: 2" \
-  --data-binary "@$DIR/silence.pcm" || echo "ERROR")
-has_text=$(echo "$resp" | python3 -c "import sys,json; print('text' in json.load(sys.stdin))" 2>/dev/null || echo "")
-has_norm=$(echo "$resp" | python3 -c "import sys,json; print('normalized' in json.load(sys.stdin))" 2>/dev/null || echo "")
-if [ "$has_text" = "True" ] && [ "$has_norm" = "True" ]; then ok "asr/prompt/raw: has text+normalized"; else fail "asr/prompt/raw: $resp"; fi
-
-# 11. Verify llama-llm has no host port mapping (internal-only)
-echo "11. Verify llama-llm is not exposed on host"
-COMPOSE_FILE="$DIR/../docker-compose.yml"
-ports_line=$(docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep 'llama-llm' || true)
-if [ -n "$ports_line" ] && ! echo "$ports_line" | grep -q '\->'; then
-  ok "llama-llm: no host port mapping"
-elif [ -z "$ports_line" ]; then
-  fail "llama-llm: service not found in docker compose ps"
-else
-  fail "llama-llm: has host port mapping: $ports_line"
-fi
-
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

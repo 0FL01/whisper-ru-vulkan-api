@@ -21,51 +21,7 @@ services:
       MODEL: /models/ggml-large-v3-turbo-russian-q5_k.bin
       LANGUAGE: ru
       THREADS: "16"
-      # LLM prompt-normalization (internal llama-server)
-      LLM_ENABLED: "true"
-      LLM_BASE_URL: http://llama-llm:8080
-      LLM_MODEL: gemma-3-1b-it
-      LLM_TIMEOUT_SECONDS: "30"
-      LLM_TEMPERATURE: "0"
-      LLM_TOP_P: "0.1"
-      LLM_MAX_TOKENS: "512"
     security_opt:
       - label=disable
     restart: unless-stopped
-    depends_on:
-      - llama-llm
     command: ["start-api"]
-
-  # -----------------------------------------------------------------------
-  # Internal LLM service — NOT exposed to host.
-  # Reachable only inside the Compose network as http://llama-llm:8080
-  # -----------------------------------------------------------------------
-  llama-llm:
-    image: local/llama-vulkan-rx780m:latest
-    build:
-      context: .
-      dockerfile: Dockerfile.llama
-    devices:
-      - /dev/dri:/dev/dri
-    volumes:
-      - ./models:/models:ro
-    environment:
-      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/radeon_icd.json
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/radeon_icd.json
-    security_opt:
-      - label=disable
-    restart: unless-stopped
-    command:
-      - llama-server
-      - --model
-      - /models/gemma-3-1B-it-QAT-Q4_0.gguf
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8080"
-      - --ctx-size
-      - "4096"
-      - --n-gpu-layers
-      - "99"
-      - --threads
-      - "8"

@@ -5,8 +5,8 @@ Dockerized-сборка [whisper.cpp](https://github.com/ggml-org/whisper.cpp) �
 
 Целевая модель: [`dvislobokov/whisper-large-v3-turbo-russian`](https://huggingface.co/dvislobokov/whisper-large-v3-turbo-russian).
 
-**Один exposed-порт** — `whisper-api` (FastAPI + whisper-server, `127.0.0.1:8001`)
-+ `llama-llm` (llama.cpp с Gemma 3 1B, внутренний, не exposed).
+**Один сервис и один exposed-порт** — `whisper-api` (FastAPI + whisper-server,
+`127.0.0.1:8001`).
 
 **Не требует установки пакетов на хост.** Всё живёт внутри контейнеров Ubuntu 24.04.
 
@@ -19,19 +19,11 @@ Host → 127.0.0.1:8001 (FastAPI) → 127.0.0.1:8080 (whisper-server) → Vulkan
        ^^^^^^^^^^^^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
             exposed                    internal (whisper-api container)
 
-Host → 127.0.0.1:8001 (FastAPI) → llama-llm:8080 (llama-server) → Vulkan GPU
-       ^^^^^^^^^^^^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-            exposed                    internal (llama-llm container, not exposed)
 ```
 
 Контейнер `whisper-api` запускает два процесса:
 1. **whisper-server** — нативный HTTP API whisper.cpp на `127.0.0.1:8080` (недоступен с хоста).
 2. **uvicorn** — FastAPI прокси на `0.0.0.0:8001` (доступен с хоста через `127.0.0.1:8001`).
-
-Контейнер `llama-llm` запускает:
-1. **llama-server** — HTTP API llama.cpp на `0.0.0.0:8080` (доступен только внутри
-   Docker Compose сети как `http://llama-llm:8080`, не exposed на хост).
-
 ---
 
 ## Требования к хосту
@@ -261,101 +253,6 @@ curl http://127.0.0.1:8001/asr/raw \
 
 ---
 
-## ASR + LLM Prompt Normalization
-
-Raw ASR:
-POST http://127.0.0.1:8001/asr/raw
-
-ASR + Gemma prompt normalization:
-POST http://127.0.0.1:8001/asr/prompt/raw
-
-The voice plugin can switch its configured endpoint from `/asr/raw` to `/asr/prompt/raw` without changing the request body contract. Both endpoints accept raw PCM and return `{ "text": "..." }`.
-
-`llama-llm` is internal-only and is not exposed to the host.
-
-### Архитектура
-
-```
-Host app / voice plugin
-  ↓
-http://127.0.0.1:8001/asr/prompt/raw
-  ↓
-FastAPI server.py
-  ↓
-internal whisper-server: http://127.0.0.1:8080/inference
-  ↓
-raw Russian transcript
-  ↓
-internal llama-server: http://llama-llm:8080/v1/chat/completions
-  ↓
-normalized prompt
-  ↓
-JSON response: { "text": "<normalized prompt>", ... }
-```
-
-Второй контейнер `llama-llm` запускает **llama.cpp** сервер с моделью
-**Gemma 3 1B** (QAT Q4_0 GGUF) через Vulkan. Контейнер внутренний —
-не имеет `ports:` маппинга и доступен только внутри Docker Compose сети
-как `http://llama-llm:8080`.
-
-### Модель LLM
-
-```bash
-# Модель должна лежать в ./models/ (mounted volume):
-ls -la ./models/gemma-3-1B-it-QAT-Q4_0.gguf
-```
-
-Модель: `gemma-3-1B-it-QAT-Q4_0.gguf` (~720 MB). Загрузите её с HuggingFace
-и поместите в `./models/` перед запуском.
-
-### Сборка и запуск
-
-```bash
-docker compose build        # собирает оба образа: whisper-api + llama-llm
-docker compose up -d        # запускает оба сервиса
-```
-
-### Проверка LLM
-
-```bash
-curl http://127.0.0.1:8001/health/llm
-# → {"llm_enabled":true,"upstream":"http://llama-llm:8080","status":"ok"}
-```
-
-### Fallback поведение
-
-Если `llama-llm` недоступен (остановлен, ещё грузится, или вернул пустой
-ответ), `/asr/prompt/raw` возвращает сырой ASR-текст:
-
-```json
-{
-  "text": "сырой asr текст",
-  "raw_text": "сырой asr текст",
-  "normalized": false,
-  "llm_error": "LLM unreachable: ..."
-}
-```
-
-Диктовка никогда не ломается из-за сбоя LLM — `text` всегда содержит
-пригодный для использования текст.
-
-### `POST /asr/prompt/raw` — ASR + LLM нормализация
-
-```bash
-curl http://127.0.0.1:8001/asr/prompt/raw \
-  -H "Content-Type: application/octet-stream" \
-  -H "X-Sample-Rate: 16000" \
-  -H "X-Channels: 1" \
-  -H "X-Sample-Width: 2" \
-  --data-binary "@audio.pcm"
-# → {"text":"pnpm test","raw_text":"пнпм тест","normalized":true}
-```
-
-Тот же контракт, что и `/asr/raw` — body = raw PCM, те же заголовки.
-VAD работает идентично (`X-VAD: true` и т.д.).
-
----
-
 ## Переменные окружения
 
 | Переменная | По умолчанию | Описание |
@@ -366,13 +263,6 @@ VAD работает идентично (`X-VAD: true` и т.д.).
 | `WHISPER_SERVER_URL` | `http://127.0.0.1:8080` | URL whisper-server (внутренний) |
 | `OPENAI_MODEL_ID` | `whisper-large-v3-turbo-russian` | ID модели в `/v1/models` |
 | `MAX_FILE_MB` | `100` | Макс. размер файла (MB) |
-| `LLM_ENABLED` | `false` | Включить LLM-нормализацию промптов |
-| `LLM_BASE_URL` | `http://llama-llm:8080` | URL внутреннего llama-server |
-| `LLM_MODEL` | `gemma-3-1b-it` | Имя модели для chat completions |
-| `LLM_TIMEOUT_SECONDS` | `30` | Таймаут LLM-запроса (сек) |
-| `LLM_TEMPERATURE` | `0` | Temperature (0 = deterministic) |
-| `LLM_TOP_P` | `0.1` | Top-p sampling |
-| `LLM_MAX_TOKENS` | `512` | Макс. токенов в ответе LLM |
 
 ---
 
@@ -383,7 +273,7 @@ docker compose up -d
 bash .smoke/smoke.sh http://127.0.0.1:8001
 ```
 
-13 тестов: health, upstream, /asr, /asr/raw, /v1/models, /v1/transcriptions (json/verbose_json/text), wrong model 400, wrong format 400, /health/llm, /asr/prompt/raw, llama-llm port isolation.
+10 проверок: health, upstream, /asr, /asr/raw, /v1/models, /v1/transcriptions (json/verbose_json/text), wrong model 400, wrong format 400.
 
 ---
 
@@ -464,24 +354,17 @@ docker compose down
 
 ### ASR (базовые)
 
-- [ ] `docker compose build` завершается успешно (оба образа).
+- [ ] `docker compose build` завершается успешно.
 - [ ] `docker compose run --rm whisper-api check-vulkan` показывает `AMD Radeon` или `RADV`.
 - [ ] `docker compose run --rm whisper-api prepare-model` создаёт:
   - `/models/ggml-large-v3-turbo-russian-f16.bin`
   - `/models/ggml-large-v3-turbo-russian-q5_k.bin`
 - [ ] `docker compose up -d` поднимает API на `127.0.0.1:8001`.
-- [ ] `bash .smoke/smoke.sh http://127.0.0.1:8001` — все 13 тестов пройдены.
+- [ ] `bash .smoke/smoke.sh http://127.0.0.1:8001` — все 10 проверок пройдены.
 - [ ] `docker compose run --rm whisper-api transcribe /audio/input.mp3` создаёт `.txt`, `.srt`, `.log`.
 - [ ] `docker compose run --rm whisper-api measure-rtf /audio/input.mp3` — RTF < 1.0.
 
-### ASR + LLM Prompt Normalization
-
-- [ ] `docker compose build` собирает `llama-llm` образ.
-- [ ] `docker compose up -d` запускает оба сервиса: `whisper-api` и `llama-llm`.
 - [ ] `whisper-api` — единственный сервис с host port mapping (`127.0.0.1:8001`).
-- [ ] `llama-llm` доступен из `whisper-api` как `http://llama-llm:8080`.
 - [ ] `POST /asr/raw` работает без изменений.
-- [ ] `POST /asr/prompt/raw` возвращает нормализованный промпт.
-- [ ] Если `llama-llm` остановлен, `/asr/prompt/raw` возвращает сырой ASR-текст.
 - [ ] Нет host-side Python/Node workflow.
 - [ ] Нет CUDA/ROCm/HIP — только Vulkan через `/dev/dri`.
