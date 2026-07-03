@@ -14,7 +14,7 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 - `Dockerfile` — whisper-api image build: apt deps → whisper.cpp (Vulkan+FFmpeg) → Python deps → scripts → CMD `start-api`.
 - `docker-compose.yml` — Single `whisper-api` service (port `127.0.0.1:8001:8001`, `/dev/dri`, model volume).
 - `scripts/start-api` — Entrypoint: launches whisper-server (bg, 127.0.0.1:8080) + uvicorn (fg, 0.0.0.0:8001), signal handling.
-- `scripts/prepare-model` — Idempotent HF download → GGML conversion → Q5_K quantization.
+- `scripts/prepare-model` — Idempotent HF GGML artifact download; source conversion/quantization only with `PREPARE_MODEL_FROM_SOURCE=true`.
 - `scripts/check-vulkan` — Verifies Vulkan device is visible inside container.
 - `scripts/measure-rtf` — Benchmarks RTF (real-time factor) on a given audio file.
 - `scripts/transcribe` — CLI transcription via whisper-cli with ffmpeg preprocessing.
@@ -34,7 +34,7 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 - **whisper-api: single container, two processes.** whisper-server (internal 127.0.0.1:8080) + uvicorn proxy (exposed 0.0.0.0:8001). Never split whisper-server and uvicorn into separate services — confirmed 130 MiB RAM vs 329 MiB for two containers.
 - **Proxy owns no model logic.** `server.py` only translates HTTP contracts and forwards to whisper-server `POST /inference`. No inference code in Python.
 - **No LLM post-processing runtime.** Dictation returns raw ASR output only; llama.cpp/Gemma normalization was removed because tests showed it hurts prompt quality.
-- **Model files are NOT in the image.** They live in `./models/` (mounted volume). `prepare-model` generates whisper models idempotently.
+- **Model files are NOT in the image.** They live in `./models/` (mounted volume). `prepare-model` downloads the published GGML Q5_K artifact idempotently by default.
 - **Model files are NOT tracked in git.** Keep `models/`, `.cache/`, local `audio/`, and `out/` artifacts out of commits. Publish GGML `.bin` files only through a separate Hugging Face model repo with Git LFS.
 - **Upstream build inputs are pinned.** Dockerfile build args `WHISPER_CPP_REF` and `OPENAI_WHISPER_REF` pin exact commits; do not revert to floating `main`/`HEAD` clones.
 - **Vulkan only.** No ROCm/HIP, no CUDA, no `--gpus all`. GPU access via `/dev/dri` device passthrough. VK_ICD_FILENAMES must point to `radeon_icd.json` (not `radeon_icd.x86_64.json` on Ubuntu 24.04).
@@ -62,10 +62,10 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 
 ### Model Pipeline (`scripts/prepare-model`)
 
-- HuggingFace → PyTorch → GGML F16 → Q5_K quantized
-- One-time CPU PyTorch install (conversion only, never used for inference)
-- Output: `models/ggml-large-v3-turbo-russian-q5_k.bin` (548 MB)
-- Idempotent: skips steps if output exists
+- Default: `MECHUK/whisper-large-v3-turbo-russian` HF model repo → `models/ggml-large-v3-turbo-russian-q5_k.bin` (548 MB)
+- Source rebuild: set `PREPARE_MODEL_FROM_SOURCE=true` to download `dvislobokov/whisper-large-v3-turbo-russian`, convert to GGML F16, then quantize
+- CPU PyTorch is installed for source conversion only, never used for inference
+- Idempotent: skips download/build if output exists
 
 ## Development Practices
 

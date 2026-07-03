@@ -37,15 +37,22 @@ re-quantization.
 - Declared license of the source model card: MIT
 - Base model lineage: `openai/whisper-large-v3-turbo`
 
-## Conversion
+## Usage
 
-Artifacts are produced by the code repo's idempotent command:
+The code repo's idempotent setup command downloads this ready-to-run Q5_K file
+by default:
 
 ```bash
 docker compose run --rm whisper-api prepare-model
 ```
 
-Default pipeline:
+To rebuild from the source Hugging Face model instead:
+
+```bash
+PREPARE_MODEL_FROM_SOURCE=true docker compose run --rm whisper-api prepare-model
+```
+
+Source rebuild pipeline:
 
 1. Download the Hugging Face model snapshot.
 2. Convert Transformers/Safetensors weights to GGML F16 with whisper.cpp.

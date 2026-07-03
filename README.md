@@ -56,9 +56,8 @@ Host → 127.0.0.1:8001 (FastAPI) → 127.0.0.1:8080 (whisper-server) → Vulkan
   # → deviceName = AMD Radeon 780M Graphics (RADV PHOENIX)
   ```
 - **15–20 GB** на диске:
-  - ~5 GB — HuggingFace-кэш + оригинальные веса
-  - ~3 GB — GGML float16
-  - ~2 GB — GGML quantized (q5_k)
+  - ~0.6 GB — готовый GGML Q5_K artifact в `models/`
+  - до ~0.6 GB — Hugging Face cache для скачанного artifact
   - ~6 GB — Docker image (PyTorch CPU для конвертации)
 
 ---
@@ -93,8 +92,15 @@ docker compose run --rm whisper-api check-vulkan
 docker compose run --rm whisper-api prepare-model
 ```
 
-Скачивает модель с HuggingFace, конвертирует в GGML (float16), квантирует (q5_k).
-Идемпотентно — при повторном запуске пропускает готовые шаги.
+По умолчанию скачивает готовый GGML Q5_K artifact из
+[`MECHUK/whisper-large-v3-turbo-russian`](https://huggingface.co/MECHUK/whisper-large-v3-turbo-russian).
+Идемпотентно — при повторном запуске пропускает скачивание, если файл уже есть.
+
+Если нужно пересобрать GGML из base model:
+
+```bash
+PREPARE_MODEL_FROM_SOURCE=true docker compose run --rm whisper-api prepare-model
+```
 
 ### 4. Запуск API
 
@@ -295,6 +301,16 @@ curl http://127.0.0.1:8001/asr/raw \
 | `OPENAI_MODEL_ID` | `whisper-large-v3-turbo-russian` | ID модели в `/v1/models` |
 | `MAX_FILE_MB` | `100` | Макс. размер файла (MB) |
 
+### Model preparation variables
+
+| Переменная | По умолчанию | Описание |
+|-----------|-------------|----------|
+| `GGML_MODEL_ID` | `MECHUK/whisper-large-v3-turbo-russian` | HF repo с готовым GGML artifact |
+| `GGML_MODEL_FILE` | `ggml-large-v3-turbo-russian-q5_k.bin` | Файл в HF repo для скачивания |
+| `GGML_Q5` | `/models/ggml-large-v3-turbo-russian-q5_k.bin` | Локальный путь runtime модели |
+| `PREPARE_MODEL_FROM_SOURCE` | `false` | `true` включает конвертацию из base HF model |
+| `HF_MODEL_ID` | `dvislobokov/whisper-large-v3-turbo-russian` | Base model для source conversion |
+
 ---
 
 ## Repository hygiene
@@ -351,12 +367,15 @@ RTF = время_инференса / длительность_аудио. RTF <
   ✓ FASTER than real-time
 ```
 
-### Квантование
+### Квантование / source rebuild
 
-По умолчанию `q5_k`. Для другого типа:
+Default `prepare-model` скачивает готовый Q5_K. Для пересборки другого quant из
+base model включите source mode:
 
 ```bash
-QUANT_TYPE=q8_0 GGML_Q5=/models/ggml-large-v3-turbo-russian-q8_0.bin \
+PREPARE_MODEL_FROM_SOURCE=true \
+  QUANT_TYPE=q8_0 \
+  GGML_Q5=/models/ggml-large-v3-turbo-russian-q8_0.bin \
   docker compose run --rm whisper-api prepare-model
 ```
 
@@ -402,7 +421,6 @@ docker compose down
 - [ ] `docker compose build` завершается успешно.
 - [ ] `docker compose run --rm whisper-api check-vulkan` показывает `AMD Radeon` или `RADV`.
 - [ ] `docker compose run --rm whisper-api prepare-model` создаёт:
-  - `/models/ggml-large-v3-turbo-russian-f16.bin`
   - `/models/ggml-large-v3-turbo-russian-q5_k.bin`
 - [ ] `docker compose up -d` поднимает API на `127.0.0.1:8001`.
 - [ ] `bash .smoke/smoke.sh http://127.0.0.1:8001` — все 10 проверок пройдены.

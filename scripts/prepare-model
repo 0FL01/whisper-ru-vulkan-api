@@ -5,11 +5,14 @@ set -euo pipefail
 # Configuration
 # ---------------------------------------------------------------------------
 HF_MODEL_ID="${HF_MODEL_ID:-dvislobokov/whisper-large-v3-turbo-russian}"
+GGML_MODEL_ID="${GGML_MODEL_ID:-MECHUK/whisper-large-v3-turbo-russian}"
+GGML_MODEL_FILE="${GGML_MODEL_FILE:-ggml-large-v3-turbo-russian-q5_k.bin}"
 HF_LOCAL_DIR="${HF_LOCAL_DIR:-/models/hf/dvislobokov__whisper-large-v3-turbo-russian}"
 CONVERT_TMP_DIR="${CONVERT_TMP_DIR:-/models/convert-tmp}"
 GGML_F16="${GGML_F16:-/models/ggml-large-v3-turbo-russian-f16.bin}"
 GGML_Q5="${GGML_Q5:-/models/ggml-large-v3-turbo-russian-q5_k.bin}"
 QUANT_TYPE="${QUANT_TYPE:-q5_k}"
+PREPARE_MODEL_FROM_SOURCE="${PREPARE_MODEL_FROM_SOURCE:-false}"
 
 # ---------------------------------------------------------------------------
 # Idempotency: if quantized model already exists, nothing to do
@@ -20,6 +23,54 @@ if [ -s "$GGML_Q5" ]; then
     echo "OK: GGML quantized model is ready."
     exit 0
 fi
+
+# ---------------------------------------------------------------------------
+# Default path: download ready-to-run GGML artifact from the project HF repo
+# ---------------------------------------------------------------------------
+if [ "$PREPARE_MODEL_FROM_SOURCE" != "true" ]; then
+    echo "Downloading ready-to-run GGML model from Hugging Face …"
+    echo "  repo: $GGML_MODEL_ID"
+    echo "  file: $GGML_MODEL_FILE"
+    echo "  dest: $GGML_Q5"
+    mkdir -p "$(dirname "$GGML_Q5")"
+    export GGML_MODEL_ID GGML_MODEL_FILE GGML_Q5
+
+    python3 -c "
+import os, shutil, sys
+from huggingface_hub import hf_hub_download
+
+repo_id = os.environ['GGML_MODEL_ID']
+filename = os.environ['GGML_MODEL_FILE']
+dest = os.environ['GGML_Q5']
+token = os.environ.get('HF_TOKEN')
+
+try:
+    downloaded = hf_hub_download(
+        repo_id=repo_id,
+        filename=filename,
+        token=token,
+    )
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp_dest = dest + '.download'
+    shutil.copyfile(downloaded, tmp_dest)
+    os.replace(tmp_dest, dest)
+except Exception as e:
+    print(f'FATAL: failed to download {repo_id}/{filename}: {e}', file=sys.stderr)
+    print('Set PREPARE_MODEL_FROM_SOURCE=true to build from the base HF model instead.', file=sys.stderr)
+    sys.exit(1)
+"
+
+    if [ ! -s "$GGML_Q5" ]; then
+        echo "FATAL: downloaded model missing or empty: $GGML_Q5" >&2
+        exit 1
+    fi
+
+    ls -lh "$GGML_Q5"
+    echo "OK: GGML quantized model is ready."
+    exit 0
+fi
+
+echo "PREPARE_MODEL_FROM_SOURCE=true: building GGML from base Hugging Face model."
 
 # ---------------------------------------------------------------------------
 # Step 1: Download HuggingFace model
