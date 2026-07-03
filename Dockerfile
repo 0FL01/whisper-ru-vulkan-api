@@ -2,6 +2,9 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+ARG WHISPER_CPP_REF=6fc7c33b4c3a2cec83e4b65abd5e96a890480375
+ARG OPENAI_WHISPER_REF=04f449b8a437f1bbd3dba5c9f826aca972e7709a
+
 # ---------------------------------------------------------------------------
 # System packages
 # ---------------------------------------------------------------------------
@@ -35,8 +38,14 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 # ---------------------------------------------------------------------------
 # whisper.cpp (Vulkan + FFmpeg)
 # ---------------------------------------------------------------------------
-RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /opt/whisper.cpp \
-    && git clone --depth 1 https://github.com/openai/whisper.git   /opt/openai-whisper
+RUN git init /opt/whisper.cpp \
+    && git -C /opt/whisper.cpp remote add origin https://github.com/ggml-org/whisper.cpp.git \
+    && git -C /opt/whisper.cpp fetch --depth 1 origin "$WHISPER_CPP_REF" \
+    && git -C /opt/whisper.cpp checkout FETCH_HEAD \
+    && git init /opt/openai-whisper \
+    && git -C /opt/openai-whisper remote add origin https://github.com/openai/whisper.git \
+    && git -C /opt/openai-whisper fetch --depth 1 origin "$OPENAI_WHISPER_REF" \
+    && git -C /opt/openai-whisper checkout FETCH_HEAD
 
 RUN cmake -S /opt/whisper.cpp -B /opt/whisper.cpp/build -G Ninja \
         -DGGML_VULKAN=1 \

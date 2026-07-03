@@ -20,6 +20,7 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 - `scripts/transcribe` — CLI transcription via whisper-cli with ffmpeg preprocessing.
 - `.smoke/smoke.sh` — 10 checks against a running server.
 - `requirements-server.txt` — FastAPI/uvicorn/httpx/python-multipart.
+- `hf-model-repo/` — Template files for a separate Hugging Face model repository (model card + LFS attributes). Do not put model weights in this code repo.
 
 ## Where To Look
 
@@ -34,6 +35,8 @@ Docker (single container, Ubuntu 24.04) · Silero VAD v6.2.0 · GGML Q5_K quanti
 - **Proxy owns no model logic.** `server.py` only translates HTTP contracts and forwards to whisper-server `POST /inference`. No inference code in Python.
 - **No LLM post-processing runtime.** Dictation returns raw ASR output only; llama.cpp/Gemma normalization was removed because tests showed it hurts prompt quality.
 - **Model files are NOT in the image.** They live in `./models/` (mounted volume). `prepare-model` generates whisper models idempotently.
+- **Model files are NOT tracked in git.** Keep `models/`, `.cache/`, local `audio/`, and `out/` artifacts out of commits. Publish GGML `.bin` files only through a separate Hugging Face model repo with Git LFS.
+- **Upstream build inputs are pinned.** Dockerfile build args `WHISPER_CPP_REF` and `OPENAI_WHISPER_REF` pin exact commits; do not revert to floating `main`/`HEAD` clones.
 - **Vulkan only.** No ROCm/HIP, no CUDA, no `--gpus all`. GPU access via `/dev/dri` device passthrough. VK_ICD_FILENAMES must point to `radeon_icd.json` (not `radeon_icd.x86_64.json` on Ubuntu 24.04).
 - **VAD is default-on per transcription request.** Model loads at startup (`--vad-model` flag); the proxy explicitly forwards `vad=true` unless the client sends `vad=false` / `X-VAD: false`. Do not enable whisper-server's global `--vad` default — use proxy-owned per-request forwarding.
 - **API bound to localhost only.** `127.0.0.1:8001` on host — no external exposure. This is a dictation backend for local agents, not a public service.

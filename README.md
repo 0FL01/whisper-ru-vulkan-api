@@ -10,6 +10,26 @@ Dockerized-сборка [whisper.cpp](https://github.com/ggml-org/whisper.cpp) �
 
 **Не требует установки пакетов на хост.** Всё живёт внутри контейнеров Ubuntu 24.04.
 
+## Public distribution layout
+
+Этот репозиторий предназначен для публикации как **code repo**: Docker/FastAPI
+proxy/scripts/docs/smoke tests. Модельные веса не хранятся в git.
+
+Рекомендуемая схема публикации:
+
+- GitHub/GitLab public repo — этот код без `models/`, `audio/`, `out/`, `.cache/`.
+- Hugging Face model repo — GGML artifacts через Git LFS:
+  - `ggml-large-v3-turbo-russian-q5_k.bin` — runtime model;
+  - `ggml-large-v3-turbo-russian-f16.bin` — optional/private conversion artifact.
+
+Шаблон Hugging Face model card и LFS attributes лежит в [`hf-model-repo/`](hf-model-repo/).
+Перед публикацией на HF скопируйте содержимое этой директории в отдельный HF
+model repository и добавьте `.bin` файлы через Git LFS.
+
+Код распространяется под MIT License. Модельные артефакты являются производными
+от [`dvislobokov/whisper-large-v3-turbo-russian`](https://huggingface.co/dvislobokov/whisper-large-v3-turbo-russian),
+чья model card декларирует MIT license.
+
 ---
 
 ## Архитектура
@@ -50,6 +70,15 @@ Host → 127.0.0.1:8001 (FastAPI) → 127.0.0.1:8080 (whisper-server) → Vulkan
 ```bash
 docker compose build
 ```
+
+Dockerfile пинит upstream commits через build args:
+
+| ARG | Default |
+|-----|---------|
+| `WHISPER_CPP_REF` | `6fc7c33b4c3a2cec83e4b65abd5e96a890480375` |
+| `OPENAI_WHISPER_REF` | `04f449b8a437f1bbd3dba5c9f826aca972e7709a` |
+
+Это фиксирует воспроизводимость сборки и не зависит от floating `main`.
 
 ### 2. Проверка Vulkan
 
@@ -265,6 +294,20 @@ curl http://127.0.0.1:8001/asr/raw \
 | `WHISPER_SERVER_URL` | `http://127.0.0.1:8080` | URL whisper-server (внутренний) |
 | `OPENAI_MODEL_ID` | `whisper-large-v3-turbo-russian` | ID модели в `/v1/models` |
 | `MAX_FILE_MB` | `100` | Макс. размер файла (MB) |
+
+---
+
+## Repository hygiene
+
+Не коммитьте runtime artifacts:
+
+- `models/` — GGML `.bin`, HF snapshots, conversion temp files;
+- `.cache/` — Hugging Face cache;
+- `audio/` — локальные входные записи;
+- `out/` — локальные транскрипты/логи.
+
+В git остаются только `.gitkeep` для пустых `audio/` и `out/`, smoke fixtures в
+`.smoke/`, исходники и документация.
 
 ---
 
