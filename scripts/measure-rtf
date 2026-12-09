@@ -1,132 +1,57 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
-
-# ---------------------------------------------------------------------------
-# Measure Real-Time Factor (RTF) for whisper-cli
-#
-# Usage:
-#   docker compose run --rm whisper-api measure-rtf /audio/input.mp3
-#   docker compose run --rm whisper-api measure-rtf /audio/input.mp3 MODEL_PATH
-#
-# RTF = wall_time / audio_duration
-#   < 1.0  = faster than real-time (GPU)
-#   ≈ 1.0  = real-time
-#   > 1.0  = slower than real-time (CPU)
-# ---------------------------------------------------------------------------
-
-MODEL="${MODEL:-/models/ggml-large-v3-turbo-russian-q5_k.bin}"
-
-if [ $# -lt 1 ]; then
-    echo "Usage: measure-rtf <audio-file> [model-path]"
-    echo ""
-    echo "Example:"
-    echo "  docker compose run --rm whisper-api measure-rtf /audio/input.mp3"
-    exit 1
+if (( $# != 1 )); then
+    echo 'Usage: scripts/measure-rtf <audio-file>' >&2
+    exit 2
 fi
 
-INPUT="$1"
-if [ $# -ge 2 ]; then
-    MODEL="$2"
+url=${ASR_URL:-http://127.0.0.1:8001}/v1/audio/transcriptions
+audio=$1
+duration=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$audio")
+awk -v d="$duration" 'BEGIN {exit !(d > 0)}'
+printf 'Audio: %s s\n' "$duration"
+
+gpu=${GPU_SYSFS:-}
+if [[ -z "$gpu" ]]; then
+    for dev in /sys/class/drm/renderD*/device; do
+        if [[ -r "$dev/vendor" && $(<"$dev/vendor") == 0x1002 && $(<"$dev/device") == 0x73df ]]; then
+            gpu=$dev
+            break
+        fi
+    done
 fi
 
-if [ ! -s "$MODEL" ]; then
-    echo "Model not found: $MODEL"
-    echo "Run: docker compose run --rm whisper-api prepare-model"
-    exit 1
+scratch=$(mktemp -d)
+monitor=
+trap 'if [[ -n "$monitor" ]]; then kill "$monitor" 2>/dev/null || :; wait "$monitor" 2>/dev/null || :; fi; rm -rf "$scratch"' EXIT
+if [[ -r "$gpu/mem_info_vram_used" && -r "$gpu/gpu_busy_percent" ]]; then
+    resident=$(<"$gpu/mem_info_vram_used")
+    (
+        while :; do
+            printf '%s %s\n' "$(<"$gpu/mem_info_vram_used")" "$(<"$gpu/gpu_busy_percent")"
+            sleep 0.05
+        done
+    ) > "$scratch/gpu" &
+    monitor=$!
 fi
 
-if [ ! -f "$INPUT" ]; then
-    echo "Input file not found: $INPUT"
-    exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# Prepare WAV
-# ---------------------------------------------------------------------------
-BASENAME="$(basename "$INPUT")"
-BASENAME="${BASENAME%.*}"
-TMP_WAV="$(mktemp /tmp/whisper-rtf-XXXXXX.wav)"
-trap 'rm -f "$TMP_WAV"' EXIT
-
-echo "=== RTF Measurement ==="
-echo "Input: $INPUT"
-echo "Model: $MODEL"
-echo ""
-
-echo "Converting to 16 kHz WAV …"
-ffmpeg -hide_banner -loglevel error -y \
-    -i "$INPUT" \
-    -ar 16000 \
-    -ac 1 \
-    -c:a pcm_s16le \
-    "$TMP_WAV"
-
-# ---------------------------------------------------------------------------
-# Get audio duration
-# ---------------------------------------------------------------------------
-AUDIO_SEC=$(ffprobe -v error -show_entries format=duration \
-    -of default=noprint_wrappers=1:nokey=1 "$TMP_WAV")
-AUDIO_SEC=$(printf '%.3f' "$AUDIO_SEC")
-echo "Audio duration: ${AUDIO_SEC}s"
-
-# ---------------------------------------------------------------------------
-# Run whisper-cli and measure wall time
-# ---------------------------------------------------------------------------
-echo "Running whisper-cli …"
-echo ""
-
-START_NS=$(date +%s%N 2>/dev/null || python3 -c "import time; print(int(time.time()*1e9))")
-
-whisper-cli \
-    -m "$MODEL" \
-    -f "$TMP_WAV" \
-    -l ru \
-    -otxt \
-    -osrt \
-    -of "/out/$BASENAME-rtf" \
-    2>&1 | tee "/out/$BASENAME-rtf.log"
-
-END_NS=$(date +%s%N 2>/dev/null || python3 -c "import time; print(int(time.time()*1e9))")
-
-# ---------------------------------------------------------------------------
-# Calculate RTF (using awk instead of bc for portability)
-# ---------------------------------------------------------------------------
-if [ ${#START_NS} -gt 12 ]; then
-    # Nanoseconds
-    ELAPSED_NS=$(( END_NS - START_NS ))
-    ELAPSED_SEC=$(awk "BEGIN { printf \"%.3f\", $ELAPSED_NS / 1000000000 }")
-else
-    # Seconds (fallback)
-    ELAPSED_SEC=$(awk "BEGIN { printf \"%.3f\", $END_NS - $START_NS }")
-fi
-
-RTF=$(awk "BEGIN { printf \"%.3f\", $ELAPSED_SEC / $AUDIO_SEC }")
-
-echo ""
-echo "================================"
-echo "  Audio duration:    ${AUDIO_SEC}s"
-echo "  Wall time:         ${ELAPSED_SEC}s"
-echo "  RTF:               ${RTF}"
-echo ""
-
-# Classify
-RTF_CHECK=$(awk "BEGIN { print ($RTF < 1.0) ? \"fast\" : (($RTF == 1.0) ? \"real\" : \"slow\") }")
-if [ "$RTF_CHECK" = "fast" ]; then
-    echo "  ✓ FASTER than real-time (${RTF}x)"
-elif [ "$RTF_CHECK" = "real" ]; then
-    echo "  ≈ Real-time (${RTF}x)"
-else
-    echo "  ✗ Slower than real-time (${RTF}x)"
-fi
-echo "================================"
-
-# ---------------------------------------------------------------------------
-# Vulkan check
-# ---------------------------------------------------------------------------
-if grep -qiE 'vulkan|ggml_vulkan|radv|AMD Radeon' "/out/$BASENAME-rtf.log" 2>/dev/null; then
-    echo ""
-    echo "Vulkan backend confirmed in log."
-else
-    echo ""
-    echo "WARNING: No Vulkan markers in log — GPU may not be active."
+# Warm this input shape before timing. HTTP wall time includes ffmpeg and VAD.
+curl -fsS -o /dev/null -F "file=@$audio" "$url"
+for _ in {1..5}; do
+    curl -fsS -o /dev/null -w '%{time_total}\n' -F "file=@$audio" "$url"
+done > "$scratch/times"
+sort -n "$scratch/times" | awk -v d="$duration" '
+    {printf "Warm: %.3f s (RTF %.3f)\n", $1, $1/d}
+    NR == 3 {mid=$1}
+    END {printf "Median: %.3f s (RTF %.3f)\n", mid, mid/d}
+'
+if [[ -n "$monitor" ]]; then
+    kill "$monitor"
+    wait "$monitor" 2>/dev/null || :
+    monitor=
+    awk -v resident="$resident" '
+        $1 > peak {peak=$1} $2 > busy {busy=$2}
+        END {printf "Whole GPU: VRAM %.0f MiB before requests, %.0f MiB peak; GPU busy peak %d%%\n",
+                    resident/1048576, peak/1048576, busy}
+    ' "$scratch/gpu"
 fi

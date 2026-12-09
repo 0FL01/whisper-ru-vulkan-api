@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-test all Whisper-ru API endpoints.
+# Smoke-test the legacy-compatible ASR API endpoints.
 # Usage: ./smoke.sh [base_url]  (default: http://127.0.0.1:8001)
 set -euo pipefail
 
@@ -46,7 +46,7 @@ if [ "$text" = "" ] && [ "$seg_count" = "0" ]; then ok "asr/raw: VAD filtered si
 echo "5. GET /v1/models"
 resp=$(curl -sf "$BASE/v1/models" || echo "ERROR")
 model_id=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])" 2>/dev/null || echo "")
-if echo "$model_id" | grep -qi "whisper"; then ok "v1/models: id=$model_id"; else fail "v1/models: $resp"; fi
+if [ "$model_id" = "whisper-large-v3-turbo-russian" ]; then ok "v1/models: id=$model_id"; else fail "v1/models: $resp"; fi
 
 # 6a. POST /v1/audio/transcriptions (json)
 echo "6a. POST /v1/audio/transcriptions (json)"
