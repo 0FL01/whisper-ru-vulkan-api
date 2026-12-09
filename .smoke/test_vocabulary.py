@@ -37,6 +37,22 @@ class VocabularyTests(unittest.TestCase):
                 self.assertEqual(self.dictionary.normalize(original), normalized)
                 self.assertEqual(self.dictionary.normalize(normalized), normalized)
 
+    def test_cloud_storage_and_network_vocabulary(self):
+        cases = {
+            "Amazon S three, эр-два, ди эн эс, Cloud Flare и си-ди-эн.":
+                "Amazon S3, R2, DNS, Cloudflare и CDN.",
+            "Залей бэкап в эс три и в клауд флэр ар ту.":
+                "Залей бэкап в S3 и в Cloudflare R2.",
+            "эс 3: s3://my-bucket/path/s3; эр 2: r2://my-bucket/path/dns.":
+                "S3: s3://my-bucket/path/s3; R2: r2://my-bucket/path/dns.",
+            "Cloud storage, с три часа, эр три, aws_s3 и worker_r2.":
+                "Cloud storage, с три часа, эр три, aws_s3 и worker_r2.",
+        }
+        for original, normalized in cases.items():
+            with self.subTest(original=original):
+                self.assertEqual(self.dictionary.normalize(original), normalized)
+                self.assertEqual(self.dictionary.normalize(normalized), normalized)
+
     def test_versions_preserve_explicit_numbers(self):
         text = "Квен четыре и квена три точка восемь. Джи пи ти шесть точка два. Qwen 38 и GPT-4o."
         self.assertEqual(self.dictionary.normalize(text),

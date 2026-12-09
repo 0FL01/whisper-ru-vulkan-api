@@ -59,7 +59,10 @@ _GGUF = re.compile(
     + "|".join(f"(?P<{label}>{_gguf_pattern(label)})" for label in sorted(_GGUF_LABELS, key=len, reverse=True))
     + r")(?!\w)", re.IGNORECASE,
 )
-_GGUF_FILENAME = re.compile(r"(?<![\w./-])([\w./-]+[.]gguf)(?![\w/-])", re.IGNORECASE)
+_LITERAL = re.compile(
+    r"((?<![\w./-])[\w./-]+[.]gguf(?![\w/-])|(?<!\w)(?:s3|r2)://[^\s`'\"<>]+)",
+    re.IGNORECASE,
+)
 _UD_VERSION = re.compile(
     rf"(?<!\w)(?:{_UD})[\s\-]+({_NUMBER})(?:[.]|\s+(?:point|точка)\s+)({_NUMBER})(?!\w)",
     re.IGNORECASE,
@@ -99,8 +102,8 @@ class Vocabulary:
         )
 
     def normalize(self, text):
-        # Do not change case or punctuation inside a literal GGUF filename.
-        parts = _GGUF_FILENAME.split(text)
+        # Preserve literal GGUF filenames and object-storage URIs.
+        parts = _LITERAL.split(text)
         return "".join(part if i % 2 else self._normalize_words(part) for i, part in enumerate(parts))
 
     def _normalize_words(self, text):
