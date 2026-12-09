@@ -1,0 +1,22 @@
+[package]
+name = "asr-once"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+half = "2"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-31", "load-dynamic", "half"] }
+realfft = "3"
+sentencepiece-rs = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.clippy]
+uninit_assumed_init = "deny"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+perf = { level = "warn", priority = -1 }
+manual_string_new = "warn"
+all = { level = "warn", priority = -1 }

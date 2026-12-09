@@ -2,22 +2,25 @@
 """OpenAI and Nemotron-compatible transcription API for GigaAM Multilingual-v2."""
 
 import asyncio
+import json
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from functools import partial
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from audio_input import AudioError
-from inference import Recognizer
+from audio_input import AudioError, SAMPLE_RATE, decode_audio
+from vocabulary import Vocabulary
 
 # A wire-level ID, not a backend selector: existing clients hardcode it.
 OPENAI_MODEL_ID = os.getenv("OPENAI_MODEL_ID", "whisper-large-v3-turbo-russian")
 MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "100"))
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
+
+MODEL_DIR = Path(os.getenv("MODEL_DIR", "/models/gigaam-cpu-optimized"))
+ORT_LIBRARY = Path(os.getenv("ORT_LIBRARY", "/opt/ort/libonnxruntime.so.1.32.0"))
 
 logger = logging.getLogger("gigaam-api")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -25,12 +28,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 @asynccontextmanager
 async def lifespan(app):
-    app.state.recognizer = Recognizer()
-    # A timeout or cancelled request cannot let the next call use a session
-    # while its previous invocation is still running.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        app.state.inference_executor = executor
-        yield
+    marker = MODEL_DIR / "cpu_optimized"
+    if not marker.is_file() or marker.read_text().strip() != "onnxruntime=1.32.0":
+        raise RuntimeError(f"Missing CPU-optimized model in {MODEL_DIR}; run prepare-model")
+    for name in ("rnnt_encoder.onnx", "encoder.data", "rnnt_advance.onnx", "vad.onnx",
+                 "rnnt_e2e_tokenizer.model", "revision", "encoder_precision"):
+        if not (MODEL_DIR / name).is_file():
+            raise RuntimeError(f"Missing {name} in {MODEL_DIR}; run prepare-model")
+    if not ORT_LIBRARY.is_file():
+        raise RuntimeError(f"Missing native ORT library: {ORT_LIBRARY}")
+    app.state.vocabulary = Vocabulary(os.getenv("VOCABULARY_PATH", Path(__file__).with_name("vocabulary.json")))
+    app.state.inference_lock = asyncio.Lock()
+    yield
 
 
 app = FastAPI(title="GigaAM Multilingual-v2 API", version="1.0.0", lifespan=lifespan)
@@ -56,17 +65,81 @@ async def _openai_error_handler(_req: Request, exc: OpenAIAPIError) -> JSONRespo
     return JSONResponse(status_code=exc.status_code, content={"error": error})
 
 
-async def _transcribe(data, *, openai=False, pcm=None, **vad_options):
+async def _recognize(data, pcm, *, language=None, vad=True, **options):
+    # Hold the slot until the child is reaped, including timeout/cancellation.
+    async with app.state.inference_lock:
+        samples = await asyncio.to_thread(decode_audio, data, pcm)
+        duration = len(samples) / (2 * SAMPLE_RATE)
+        if not samples:
+            return duration, []
+        tag = {"english": "en", "en": "en", "auto": "auto"}.get((language or "").strip().lower(), "ru-en")
+        cmd = ["asr-once", MODEL_DIR, ORT_LIBRARY, "-", "--preoptimized", "--language", tag]
+        if not vad:
+            cmd.append("--no-vad")
+        for name, flag in (("vad_threshold", "--threshold"), ("vad_min_silence_duration_ms", "--silence-ms"),
+                           ("vad_min_speech_duration_ms", "--speech-ms"), ("vad_speech_pad_ms", "--pad-ms")):
+            if options.get(name) is not None:
+                cmd.extend((flag, str(options[name])))
+        # Shield spawn so cancellation cannot lose the handle to a just-started child.
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        ))
+        communicate = None
+        try:
+            proc = await asyncio.shield(spawn)
+            communicate = asyncio.create_task(proc.communicate(samples))
+            stdout, stderr = await asyncio.shield(communicate)
+        except asyncio.CancelledError:
+            proc = await spawn
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            if communicate is None:
+                await proc.communicate()
+            else:
+                await communicate
+            raise
+        if proc.returncode:
+            raise RuntimeError(f"asr-once exited {proc.returncode}: {stderr.decode(errors='replace')}")
+        segments = json.loads(stdout)
+        for segment in segments:
+            segment["start"] = round(segment["start"], 3)
+            segment["end"] = round(segment["end"], 3)
+            segment["text"] = app.state.vocabulary.normalize(segment["text"])
+        return duration, segments
+
+
+async def _disconnected(request):
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _until_disconnect(request, work):
+    task = asyncio.create_task(work)
+    disconnected = asyncio.create_task(_disconnected(request))
+    try:
+        await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            return task.result()
+        raise HTTPException(499, "Client disconnected.")
+    finally:
+        for pending in (task, disconnected):
+            pending.cancel()
+        await asyncio.gather(task, disconnected, return_exceptions=True)
+
+
+async def _transcribe(request, data, *, openai=False, pcm=None, **vad_options):
     error = OpenAIAPIError if openai else HTTPException
     if len(data) > MAX_FILE_BYTES:
         subject = "Payload" if pcm is not None else "File"
         raise error(413, f"{subject} too large (max {MAX_FILE_MB}MB)")
     try:
-        worker = asyncio.get_running_loop().run_in_executor(
-            app.state.inference_executor,
-            partial(app.state.recognizer.transcribe, data, pcm=pcm, **vad_options),
-        )
-        duration, segments = await asyncio.wait_for(worker, timeout=300)
+        async with asyncio.timeout(300):
+            duration, segments = await _until_disconnect(request, _recognize(data, pcm, **vad_options))
+    except HTTPException:
+        raise
     except TimeoutError as exc:
         if openai:
             raise OpenAIAPIError(504, "Inference timeout", type="server_error") from exc
@@ -86,12 +159,13 @@ async def health():
 
 @app.get("/health/upstream")
 async def health_upstream():
-    # Lifespan must initialize and warm the GPU session before serving HTTP.
+    # Report gateway readiness without loading or keeping a model resident.
     return {"status": "ok"}
 
 
 @app.post("/asr")
 async def asr(
+    request: Request,
     file: UploadFile = File(...),
     vad: bool = Form(True),
     vad_threshold: float | None = Form(None),
@@ -100,7 +174,7 @@ async def asr(
     vad_speech_pad_ms: int | None = Form(None),
 ):
     _, result = await _transcribe(
-        await file.read(MAX_FILE_BYTES + 1), vad=vad, vad_threshold=vad_threshold,
+        request, await file.read(MAX_FILE_BYTES + 1), vad=vad, vad_threshold=vad_threshold,
         vad_min_silence_duration_ms=vad_min_silence_duration_ms,
         vad_min_speech_duration_ms=vad_min_speech_duration_ms,
         vad_speech_pad_ms=vad_speech_pad_ms,
@@ -128,7 +202,7 @@ async def asr_raw(
         if len(data) > MAX_FILE_BYTES:
             raise HTTPException(413, f"Payload too large (max {MAX_FILE_MB}MB)")
     _, result = await _transcribe(
-        data, pcm=(x_sample_rate, x_channels), vad=x_vad, vad_threshold=x_vad_threshold,
+        request, data, pcm=(x_sample_rate, x_channels), vad=x_vad, vad_threshold=x_vad_threshold,
         vad_min_silence_duration_ms=x_vad_min_silence_ms,
         vad_min_speech_duration_ms=x_vad_min_speech_ms,
         vad_speech_pad_ms=x_vad_speech_pad_ms,
@@ -145,6 +219,7 @@ async def openai_models():
 
 @app.post("/v1/audio/transcriptions")
 async def openai_transcriptions(
+    request: Request,
     file: UploadFile | None = File(None),
     model: str | None = Form(None),
     response_format: str = Form("json"),
@@ -167,7 +242,7 @@ async def openai_transcriptions(
             param="response_format", code="unsupported_response_format",
         )
     duration, result = await _transcribe(
-        await file.read(MAX_FILE_BYTES + 1), openai=True, language=language, vad=vad, vad_threshold=vad_threshold,
+        request, await file.read(MAX_FILE_BYTES + 1), openai=True, language=language, vad=vad, vad_threshold=vad_threshold,
         vad_min_silence_duration_ms=vad_min_silence_duration_ms,
         vad_min_speech_duration_ms=vad_min_speech_duration_ms,
         vad_speech_pad_ms=vad_speech_pad_ms,

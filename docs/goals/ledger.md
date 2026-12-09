@@ -207,3 +207,34 @@ shared8 remains an option for a future revision, not a simultaneous setting.
   block sizing variant without THP also gave no material gain over smallpool.
 - Revisit: evidenced DTLB bottleneck and a different allocator/mmap mechanism.
 - Evidence: local `clean2-smallpool-thp.json`, `clean2-smallpool-dyn4.json`.
+
+### H-ONE-SHOT-OPTIMIZED — move graph rewriting out of the request
+- Verdict: accepted for the native CPU CLI on the pinned model and ORT.
+- Result: stock / raw external / preoptimized short p50 2.518 / 2.223 /
+  1.267 s, five alternating fresh processes per variant. Reoptimizing the
+  preoptimized file took 1.403 s. 16/16 default-VAD JSONs matched HTTP stock.
+- Cost: ~596 MiB optimized bundle versus ~546 MiB stock, no changed quantized
+  UINT8 weight payload. Host-specific ORT artifact, not for WebGPU.
+- Evidence: local benchmark and [native goal](2026-12-09-native-oneshot.md).
+
+### H-ONE-SHOT-PREPACK — cold-prepack cost can dominate first-token latency
+- Verdict: accepted for adaptive one-short-segment native routing.
+- Conditions: same optimized bundle, standalone Rust CPU EP 1.32.
+- Result: normal p50 1.267 s, 909 MiB peak RSS; parallel prepack 0.731 s but
+  1303 MiB; disabling prepack 0.820 s and 727 MiB (five warm-cache launches).
+  Encoder creation 825 → 112 ms without prepack, with a higher Run cost.
+  16/16 full fixture JSONs matched. 4.81 s median 1.49 → 1.01 s, but 65 s
+  4.57 → 10.64 s if prepack is disabled for all chunks. Hence ≤5 s and exactly
+  one VAD segment only. Parallel with 4/6 threads or no arena still used
+  ~1300 MiB; concurrent advance loading was only ~27 ms faster at extra RSS.
+- Revisit: full response parity and native length crossover; do not assume
+  an uninterrupted long recording benefits, or keep parallel prepack as default
+  just for a small lead on the shortest recording.
+
+### H-ONE-SHOT-COMPACT — exact smaller constants can recover disk size
+- Verdict: partial. 609 widened FP32 tensors roundtrip exactly via FP16.
+- Result: with load-time basic cast folding, bundle shrinks ~50 MiB down to
+  essentially stock size. Short p50 (five runs) 1.449 vs 1.267 s for full
+  optimized bundle; exact output on the short control. No lossy weight change.
+- Revisit: see if compact plus the cold-prepack routing meets the same threshold;
+  the user explicitly selected the full-size variant if it is faster.

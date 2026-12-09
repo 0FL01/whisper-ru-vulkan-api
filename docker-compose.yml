@@ -1,17 +1,14 @@
 services:
   # Keep the Compose service name so `up` replaces the existing deployment.
   whisper-api:
-    image: local/gigaam-multilingual-v2-webgpu:latest
+    image: local/gigaam-native-api:latest
     build: .
     ports:
       - "127.0.0.1:${ASR_PORT:-8001}:8001"
     volumes:
       - ./models:/models:ro
     environment:
-      MODEL_DIR: ${MODEL_DIR:-/models/gigaam-multilingual-v2-rnnt-mixed-attn8}
-      ASR_DEVICE: cpu
-      ASR_CPU_PROFILE: "${ASR_CPU_PROFILE:-split}"
-      THREADS: "${THREADS:-}"
+      MODEL_DIR: ${MODEL_DIR:-/models/gigaam-cpu-optimized}
     security_opt:
       - label=disable
     restart: unless-stopped

@@ -1,3 +1,6 @@
 #!/bin/sh
 set -eu
-exec python /app/prepare_model.py "$@"
+python /app/prepare_model.py "$@"
+if [ "${MODEL_PRECISION:-mixed-attn8}" = mixed-attn8 ]; then
+    python /app/prepare_native.py "${MODEL_DIR:-/models/gigaam-multilingual-v2-rnnt-mixed-attn8}" /models/gigaam-cpu-optimized
+fi

@@ -6,3 +6,5 @@ out/
 .smoke/
 README.md
 .gitignore
+
+native/target/

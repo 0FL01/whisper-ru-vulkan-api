@@ -1,4 +1,4 @@
-"""Decode request audio once to GigaAM's 16 kHz mono float32 waveform."""
+"""Decode request audio once to 16 kHz mono signed 16-bit PCM."""
 
 import logging
 import struct
@@ -7,9 +7,7 @@ import tempfile
 import wave
 from pathlib import Path
 
-import numpy as np
-import torch
-from gigaam.preprocess import SAMPLE_RATE
+SAMPLE_RATE = 16000
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +86,4 @@ def decode_audio(data, pcm=None):
     if samples is None:
         samples = _ffmpeg_pcm(data, pcm)
 
-    # Identical conversion to FFmpeg pcm_s16le -> pcm_f32le, without a second process.
-    waveform = np.frombuffer(samples, dtype="<i2").astype(np.float32)
-    waveform *= np.float32(1 / 32768)
-    return torch.from_numpy(waveform)
+    return samples
