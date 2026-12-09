@@ -4,7 +4,9 @@ Single Docker service for Russian/English prompt dictation on Radeon RX 6700 XT.
 
 ## Map
 - `server.py` owns the HTTP wire contracts and serializes inference requests.
-- `inference.py` owns audio conversion, VAD and the official GigaAM ONNX wrapper.
+- `audio_input.py` decodes once; take the direct path only for validated 16 kHz mono PCM/WAV.
+- `inference.py` owns VAD and the official GigaAM ONNX wrapper. The pinned VAD
+  loader is adapted at image build time to accept the already decoded waveform.
 - `prepare_model.py` exports the pinned HF Multilingual-v2 RNN-T, quantizes encoder weights, and exports VAD.
 - `vocabulary.json` maps recognizer spellings; `vocabulary.py` owns contextual rules.
   Verify ambiguous aliases with negative tests; never infer missing words or version digits.

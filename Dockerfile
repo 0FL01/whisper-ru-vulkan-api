@@ -26,6 +26,26 @@ COPY scripts/prepare-model /usr/local/bin/
 CMD ["prepare-model"]
 
 FROM common AS runtime
-COPY server.py inference.py vocabulary.py vocabulary.json /app/
+# Let the pinned GigaAM segmenter consume the decoded waveform without changing
+# its VAD/timestamp logic. Fail the build if the pinned source no longer matches.
+RUN python - <<'PYTHON'
+from importlib.util import find_spec
+from pathlib import Path
+
+path = Path(find_spec("gigaam").origin).with_name("vad_utils.py")
+source = path.read_text()
+before = '''    min_silence_duration: float = 0.1,
+) -> Tuple[List[torch.Tensor], List[Tuple[float, float]]]:
+    """Merge padded speech and split long segments at pauses or minimum speech probability."""
+    audio = load_audio(wav_file)
+'''
+after = before.replace(') -> Tuple', '    *,\n    waveform: Optional[torch.Tensor] = None,\n) -> Tuple').replace(
+    'audio = load_audio(wav_file)', 'audio = load_audio(wav_file) if waveform is None else waveform',
+)
+if source.count(before) != 1:
+    raise SystemExit("GigaAM VAD waveform patch no longer matches pinned source")
+path.write_text(source.replace(before, after))
+PYTHON
+COPY server.py audio_input.py inference.py vocabulary.py vocabulary.json /app/
 COPY scripts/start-api scripts/check-vulkan /usr/local/bin/
 CMD ["start-api"]

@@ -3,9 +3,7 @@
 import json
 import logging
 import os
-import subprocess
 import tempfile
-import wave
 from pathlib import Path
 
 import hydra
@@ -14,19 +12,14 @@ import onnxruntime as ort
 import onnxruntime_ep_webgpu as webgpu
 import torch
 from gigaam.onnx_utils import infer_onnx, load_onnx
-from gigaam.preprocess import SAMPLE_RATE, load_audio
+from gigaam.preprocess import SAMPLE_RATE
 from gigaam.vad_utils import segment_audio_file
 
+from audio_input import decode_audio
 from vocabulary import Vocabulary
 
 logger = logging.getLogger(__name__)
 MAX_SEGMENT_SECONDS = 30
-
-
-class AudioError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
 
 
 class Recognizer:
@@ -120,49 +113,28 @@ class Recognizer:
         vad_min_silence_duration_ms=None, vad_min_speech_duration_ms=None,
         vad_speech_pad_ms=None,
     ):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "input"
-            target = Path(tmp) / "audio.wav"
-            source.write_bytes(data)  # seekable input for MP4 and other containers
-            flags = []
-            if pcm is not None:
-                rate, channels = pcm
-                flags = ["-f", "s16le", "-ar", str(rate), "-ac", str(channels)]
-            proc = subprocess.run(
-                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *flags,
-                 "-i", str(source), "-vn", "-ar", str(SAMPLE_RATE), "-ac", "1",
-                 "-c:a", "pcm_s16le", str(target)], capture_output=True,
+        audio = decode_audio(data, pcm=pcm)
+        duration = len(audio) / SAMPLE_RATE
+        if not duration:
+            return duration, []
+        if vad:
+            threshold = 0.5 if vad_threshold is None else float(np.clip(vad_threshold, 0, 1))
+            silence = 100 if vad_min_silence_duration_ms is None else max(0, vad_min_silence_duration_ms)
+            speech = 250 if vad_min_speech_duration_ms is None else max(0, vad_min_speech_duration_ms)
+            pad = 30 if vad_speech_pad_ms is None else max(0, vad_speech_pad_ms)
+            chunks, bounds = segment_audio_file(
+                None, SAMPLE_RATE, vad=self._vad, waveform=audio,
+                merge_gap=min(1.0, silence / 1000), pad=min(2.0, pad / 1000),
+                threshold=threshold, neg_threshold=max(0.0, threshold - 0.15),
+                min_silence_duration=silence / 1000, min_speech_duration=speech / 1000,
+                strict_limit_duration=MAX_SEGMENT_SECONDS,
             )
-            if proc.returncode != 0:
-                detail = proc.stderr.decode(errors="replace").strip()
-                logger.warning("Audio conversion failed: %s", detail)
-                if pcm is not None:
-                    raise AudioError(400, f"ffmpeg PCM→WAV failed: {detail or 'unknown error'}")
-                raise AudioError(500, '{"error":"FFmpeg conversion failed."}')
-
-            with wave.open(str(target)) as wav:
-                duration = wav.getnframes() / SAMPLE_RATE
-            if not duration:
-                return duration, []
-            if vad:
-                threshold = 0.5 if vad_threshold is None else float(np.clip(vad_threshold, 0, 1))
-                silence = 100 if vad_min_silence_duration_ms is None else max(0, vad_min_silence_duration_ms)
-                speech = 250 if vad_min_speech_duration_ms is None else max(0, vad_min_speech_duration_ms)
-                pad = 30 if vad_speech_pad_ms is None else max(0, vad_speech_pad_ms)
-                chunks, bounds = segment_audio_file(
-                    str(target), SAMPLE_RATE, vad=self._vad,
-                    merge_gap=min(1.0, silence / 1000), pad=min(2.0, pad / 1000),
-                    threshold=threshold, neg_threshold=max(0.0, threshold - 0.15),
-                    min_silence_duration=silence / 1000, min_speech_duration=speech / 1000,
-                    strict_limit_duration=MAX_SEGMENT_SECONDS,
-                )
-            else:
-                # Do not filter any audio, but bound full-context attention memory.
-                audio = load_audio(str(target))
-                limit = MAX_SEGMENT_SECONDS * SAMPLE_RATE
-                chunks = audio.split(limit)
-                bounds = [(i * limit / SAMPLE_RATE, (i * limit + len(c)) / SAMPLE_RATE)
-                          for i, c in enumerate(chunks)]
+        else:
+            # Do not filter any audio, but bound full-context attention memory.
+            limit = MAX_SEGMENT_SECONDS * SAMPLE_RATE
+            chunks = audio.split(limit)
+            bounds = [(i * limit / SAMPLE_RATE, (i * limit + len(c)) / SAMPLE_RATE)
+                      for i, c in enumerate(chunks)]
 
         chunks = [torch.nn.functional.pad(c, (0, max(0, 320 - len(c)))) for c in chunks]
         texts = self._decode(chunks, language=language) if chunks else []

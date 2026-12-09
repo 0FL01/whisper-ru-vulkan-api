@@ -11,7 +11,8 @@ from functools import partial
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from inference import AudioError, Recognizer
+from audio_input import AudioError
+from inference import Recognizer
 
 # A wire-level ID, not a backend selector: existing clients hardcode it.
 OPENAI_MODEL_ID = os.getenv("OPENAI_MODEL_ID", "whisper-large-v3-turbo-russian")

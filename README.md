@@ -35,8 +35,10 @@ WebGPU EP (ORT 1.32.0 + плагин 0.6.0) работает через Dawn/Vul
 одинаковых GPU задайте конкретный PCI адрес, например `DRI_PRIME=pci-0000_2d_00_0!`.
 Если карта или GPU compute не подтверждаются при старте, служба не открывает API.
 
-ffmpeg декодирует аудио в mono PCM 16 кГц. GigaAM VAD работает на CPU и выделяет
-участки речи; каждый участок до 30 с распознаётся в full-context, batch size 1.
+Аудио декодируется один раз в mono 16 кГц. Готовые PCM s16le / WAV PCM16
+этого формата идут напрямую; для остальных форматов запускается один ffmpeg.
+VAD и ASR получают одну и ту же декодированную волну без повторного запуска
+ffmpeg. GigaAM VAD работает на CPU и выделяет участки речи; каждый участок до 30 с распознаётся в full-context, batch size 1.
 WebGPU читает упакованные INT8-веса напрямую; у энкодера остаются FP16
 активации. Если прогрев не исполнил `MatMulNBits` на GPU или обнаружил такой
 оператор на CPU, служба с INT8 не стартует. Служебные операции энкодера могут
@@ -113,6 +115,8 @@ curl -fsS -H 'X-Sample-Rate: 16000' -H 'X-Channels: 1' -H 'X-Sample-Width: 2' \
 
 ```sh
 PYTHONPATH=. python3 -m unittest discover -s .smoke -p 'test_*.py'
+docker compose run --rm --no-deps -v "$PWD/.smoke:/checks:ro" -e PYTHONPATH=/app \
+  whisper-api python /checks/audio_input_tests.py
 bash .smoke/smoke.sh
 scripts/transcribe audio/sample.wav
 scripts/measure-rtf audio/sample.wav
@@ -124,7 +128,8 @@ scripts/measure-rtf audio/sample.wav
 операций: `WEBGPU_PROFILE=/out/encoder.json docker compose up -d --force-recreate whisper-api`.
 Этот профиль содержит фактически исполненные ORT kernels на стартовом прогреве.
 
-На RX 6700 XT на одной записи (11,29 с, медиана пяти тёплых HTTP-запросов):
+До оптимизации декодирования аудио на RX 6700 XT (запись 11,29 с, медиана
+пяти тёплых HTTP-запросов):
 
 | Энкодер | ONNX на диске | VRAM процесса по AMD DRM | HTTP / RTF |
 |---|---:|---:|---:|
@@ -136,6 +141,10 @@ scripts/measure-rtf audio/sample.wav
 энкодера занял 213 / 915 / 287 мс соответственно; CPU-декодер — 23–25 мс.
 Уровень 4 ускоряет INT8, сохраняя большую часть экономии VRAM. Цифры VRAM —
 резидентная память процесса после запроса, не пик для любого аудио.
+
+После перехода на единое декодирование медиана семи тёплых HTTP-запросов
+`/asr/raw` на 2,0 с mono PCM 16 кГц снизилась с **191 до 81 мс**. Сравнение
+статусов, текста и сегментов на PCM, WAV и AAC не показало различий.
 
 **Откат на FP16**, если важнее скорость и хватает VRAM:
 
