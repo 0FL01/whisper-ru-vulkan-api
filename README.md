@@ -90,7 +90,11 @@ curl -fsS -H 'X-Sample-Rate: 16000' -H 'X-Channels: 1' -H 'X-Sample-Width: 2' \
 `SSH`, `MCP`), команды (`Docker Compose`, `git worktree`) и имена файлов
 (`AGENTS.md`, `SKILL.md`, `docker-compose.yml`). Добавлены термины DevOps и
 инференса, например `CI/CD`, `GitHub Actions`, `WebGPU`, `ONNX Runtime`,
-`ROCm` и `KV cache`. Правила действуют на всех endpoints распознавания.
+`ROCm` и `KV cache`, аппаратные обозначения (`HIP`, `CUDA`, `RDNA`, `AVX512`),
+имена движков (`Strata`, `PolyStrata`), инструменты команд (`helpdesk`,
+`Mattermost`, `Confluence`, `Jira`, `GitLab`) и метрики. `TTFT` / `time to first token` —
+время до первого токена; `time to correct result` — время от запуска агента до
+корректного решения. Правила действуют на всех endpoints распознавания.
 
 Дополнительные правила в `vocabulary.py` обрабатывают явно произнесённые версии
 («джи пи ти шесть точка два» → `GPT-6.2`) и формы слова «сабагент» без потери

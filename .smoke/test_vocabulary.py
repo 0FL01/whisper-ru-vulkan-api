@@ -92,3 +92,35 @@ class VocabularyTests(unittest.TestCase):
     def test_agent_terms_and_ambiguous_names_leave_prose_alone(self):
         text = 'Без сабагентов: агент сделал ревью, добавь скилл и план. Сделай ребейз. Не меняй compose и env.'
         self.assertEqual(self.dictionary.normalize(text), text)
+
+    def test_hardware_and_inference_runtime_vocabulary(self):
+        cases = {
+            'Эйч ай пи, ар ди эн эй, рдна два, джи си эн и си ди эн эй.':
+                'HIP, RDNA, RDNA2, GCN и CDNA.',
+            'Проверь хип рантайм, кьюда, энвидия, интэл, эй эм четыре и райзен.':
+                'Проверь HIP runtime, CUDA, NVIDIA, Intel, AM4 и Ryzen.',
+            'Эй ви экс, эй ви икс два и эй ви экс пятьсот двенадцать.':
+                'AVX, AVX2 и AVX512.',
+            'Stretta and PolyStretta.': 'Strata and PolyStrata.',
+            'Полистрата или страта, AVX-512, AM 4 и RDNA 3.':
+                'PolyStrata или Strata, AVX512, AM4 и RDNA3.',
+            'Куда идти? Куда ставить куда тулкит?':
+                'Куда идти? Куда ставить CUDA Toolkit?',
+        }
+        for original, normalized in cases.items():
+            with self.subTest(original=original):
+                self.assertEqual(self.dictionary.normalize(original), normalized)
+                self.assertEqual(self.dictionary.normalize(normalized), normalized)
+
+    def test_inference_latency_metrics_are_distinct(self):
+        text = 'Замерь ти ти эф ти, тайм ту фёрст токен и time to corrent result.'
+        self.assertEqual(self.dictionary.normalize(text),
+                         'Замерь TTFT, time to first token и time to correct result.')
+        self.assertEqual(self.dictionary.normalize('Нужен корректный результат, не первый токен.'),
+                         'Нужен корректный результат, не первый токен.')
+
+    def test_collaboration_tools_and_gitlab_ci(self):
+        text = 'Пиши в хэлп деск и маттермост, проверь конфлюэнс и карточку в джире. Открой гитлаб и гитлаб си ай.'
+        self.assertEqual(self.dictionary.normalize(text),
+                         'Пиши в helpdesk и Mattermost, проверь Confluence и карточку в Jira. Открой GitLab и GitLab CI.')
+        self.assertEqual(self.dictionary.normalize('Мало жира.'), 'Мало жира.')
