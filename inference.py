@@ -26,12 +26,12 @@ class Recognizer:
     def __init__(self):
         threads = int(os.getenv("THREADS", "4"))
         torch.set_num_threads(threads)
-        model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-int8-a4"))
+        model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-mixed-attn8"))
         if not (model_dir / "revision").is_file():
             raise RuntimeError(f"Model not prepared in {model_dir}; run prepare-model")
         marker = model_dir / "encoder_precision"
         precision = marker.read_text().strip() if marker.is_file() else "fp16"
-        if precision not in ("fp16", "int8"):
+        if precision not in ("fp16", "int8", "mixed-attn8"):
             raise RuntimeError(f"Unsupported encoder precision: {precision}")
         ort.register_execution_provider_library("webgpu", webgpu.get_library_path())
         device = next((d for d in ort.get_ep_devices() if d.ep_name == webgpu.get_ep_name()), None)
@@ -80,8 +80,10 @@ class Recognizer:
             raise RuntimeError(f"No encoder compute executed with {provider}")
         quant_kernels = ops.get((provider, "MatMulNBits"), 0)
         off_gpu = sum(count for (ep, op), count in ops.items() if op == "MatMulNBits" and ep != provider)
-        if precision == "int8" and (quant_kernels == 0 or off_gpu):
-            raise RuntimeError(f"INT8 encoder requires GPU MatMulNBits; GPU={quant_kernels}, other={off_gpu}")
+        if precision != "fp16" and (quant_kernels == 0 or off_gpu):
+            raise RuntimeError(f"{precision} encoder requires GPU MatMulNBits; GPU={quant_kernels}, other={off_gpu}")
+        if precision == "mixed-attn8" and quant_kernels != 237:
+            raise RuntimeError(f"Expected 237 GPU MatMulNBits kernels for {precision}; got {quant_kernels}")
         logger.info(
             "Encoder warmup (%s): %s executed %d compute kernels (%d MatMulNBits); RNN-T advance and VAD on CPU",
             precision, provider, gpu_compute, quant_kernels,

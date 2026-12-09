@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import onnx
@@ -21,7 +22,11 @@ REVISION = "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8"
 
 
 FP16_DIR = Path("/models/gigaam-multilingual-v2-rnnt-fp16")
-INT8_DIR = Path("/models/gigaam-multilingual-v2-rnnt-int8-a4")
+MODEL_DIRS = {
+    "fp16": FP16_DIR,
+    "int8": Path("/models/gigaam-multilingual-v2-rnnt-int8-a4"),
+    "mixed-attn8": Path("/models/gigaam-multilingual-v2-rnnt-mixed-attn8"),
+}
 REQUIRED = (
     "rnnt.yaml", "rnnt_encoder.onnx", "rnnt_advance.onnx",
     "rnnt_e2e_tokenizer.model", "vad.yaml", "vad.onnx",
@@ -36,26 +41,47 @@ def prepared(directory):
     )
 
 
-def quantize_encoder(encoder):
+def quantize_encoder(encoder, precision):
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
     logging.getLogger("onnxruntime.quantization.matmul_nbits_quantizer").setLevel(logging.WARNING)
-    # Only quantize constant MatMul weights. QOperator lets WebGPU consume
-    # packed weights directly, rather than materializing an FP16 weight copy.
-    # Level 4 also permits WebGPU's packed integer compute path (DP4A).
-    quantizer = MatMulNBitsQuantizer(
-        str(encoder), bits=8, block_size=32, is_symmetric=True, accuracy_level=4,
-        op_types_to_quantize=("MatMul",),
+    model = onnx.load(encoder)
+    stages = [(8, [])]
+    if precision == "mixed-attn8":
+        names = {node.name for node in model.graph.node if node.op_type == "MatMul"}
+        # Preserve INT8 for attention, language conditioning and transitions
+        # outside the encoder blocks. Use INT4 for the remaining constant weights.
+        keep_int8 = {
+            name for name in names
+            if "/self_attn/" in name or "/language_fusion/" in name
+            or not name.startswith("/encoders.") or "/layers." not in name
+        }
+        stages = [(8, sorted(names - keep_int8)), (4, sorted(keep_int8))]
+
+    for bits, exclude in stages:
+        # QOperator consumes packed weights directly. Level 4 also permits
+        # WebGPU's packed integer compute path (DP4A).
+        quantizer = MatMulNBitsQuantizer(
+            model, bits=bits, block_size=32, is_symmetric=True, accuracy_level=4,
+            op_types_to_quantize=("MatMul",), nodes_to_exclude=exclude,
+        )
+        quantizer.process()
+        model = quantizer.model.model
+        del quantizer
+
+    counts = Counter(
+        next(attr.i for attr in node.attribute if attr.name == "bits")
+        for node in model.graph.node if node.op_type == "MatMulNBits"
     )
-    quantizer.process()
-    count = sum(node.op_type == "MatMulNBits" for node in quantizer.model.model.graph.node)
-    if not count:
-        raise RuntimeError("INT8 export produced no MatMulNBits nodes")
-    onnx.save(quantizer.model.model, encoder)
-    del quantizer
+    if not counts or (precision == "mixed-attn8" and counts != {8: 87, 4: 150}):
+        raise RuntimeError(f"Unexpected {precision} encoder MatMulNBits counts: {dict(counts)}")
+    onnx.save(model, encoder)
+    del model
     onnx.checker.check_model(encoder)
-    (encoder.parent / "encoder_precision").write_text("int8\n")
-    print(f"Quantized {count} encoder MatMul nodes to INT8 weights")
+    (encoder.parent / "encoder_precision").write_text(precision + "\n")
+    print("Quantized encoder MatMul nodes: " + ", ".join(
+        f"{count} INT{bits}" for bits, count in sorted(counts.items(), reverse=True)
+    ))
 
 
 def export_fp16(export):
@@ -94,10 +120,10 @@ def export_fp16(export):
 
 
 def main():
-    precision = os.getenv("MODEL_PRECISION", "int8")
-    if precision not in ("fp16", "int8"):
-        raise SystemExit("MODEL_PRECISION must be int8 or fp16")
-    output = Path(os.getenv("MODEL_DIR", INT8_DIR if precision == "int8" else FP16_DIR))
+    precision = os.getenv("MODEL_PRECISION", "mixed-attn8")
+    if precision not in MODEL_DIRS:
+        raise SystemExit(f"MODEL_PRECISION must be one of: {', '.join(MODEL_DIRS)}")
+    output = Path(os.getenv("MODEL_DIR", MODEL_DIRS[precision]))
     if output.exists():
         marker = output / "encoder_precision"
         existing_precision = marker.read_text().strip() if marker.is_file() else "fp16"
@@ -110,14 +136,14 @@ def main():
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         export = Path(tmp) / "export"
         export.mkdir()
-        if precision == "int8" and prepared(FP16_DIR) and not (FP16_DIR / "encoder_precision").exists():
+        if precision != "fp16" and prepared(FP16_DIR) and not (FP16_DIR / "encoder_precision").exists():
             print(f"Reusing pinned FP16 export: {FP16_DIR}")
             for name in (*REQUIRED, "revision"):
                 shutil.copyfile(FP16_DIR / name, export / name)
         else:
             export_fp16(export)
-        if precision == "int8":
-            quantize_encoder(export / "rnnt_encoder.onnx")
+        if precision != "fp16":
+            quantize_encoder(export / "rnnt_encoder.onnx", precision)
         export.rename(output)
 
 

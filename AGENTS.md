@@ -14,9 +14,10 @@ Single Docker service for Russian/English prompt dictation on Radeon RX 6700 XT.
 ## Invariants
 - Keep `127.0.0.1:8001`, existing endpoints and the legacy OpenAI model ID.
   Compose service `whisper-api` and public wire labels do not imply a Whisper backend.
-- One worker; sessions initialized once. Default INT8 weight-only encoder, FP16
+- One worker; sessions initialized once. Default `mixed-attn8` weight-only
+  encoder (INT8 attention/language/transition weights, INT4 elsewhere), FP16
   activations, native `MatMulNBits` on WebGPU/RADV. CPU for RNN-T advance and VAD;
-  do not silently run quantized matmuls on CPU. FP16 rollback is in `README.md`.
+  do not silently run quantized matmuls on CPU. INT8/FP16 rollback is in `README.md`.
 - Full-context ASR, `e2e` head, batch size 1, max 30 s per chunk.
   VAD defaults on in every transcription endpoint. `ru-en` is the dictation hint;
   use the deterministic vocabulary, no LLM postprocessing.
