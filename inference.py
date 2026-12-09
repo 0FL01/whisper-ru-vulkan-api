@@ -9,7 +9,6 @@ from pathlib import Path
 import hydra
 import numpy as np
 import onnxruntime as ort
-import onnxruntime_ep_webgpu as webgpu
 import torch
 from gigaam.onnx_utils import infer_onnx, load_onnx
 from gigaam.preprocess import SAMPLE_RATE
@@ -24,7 +23,10 @@ MAX_SEGMENT_SECONDS = 30
 
 class Recognizer:
     def __init__(self):
-        threads = int(os.getenv("THREADS", "4"))
+        backend = os.getenv("ASR_DEVICE", "cpu")
+        if backend not in {"cpu", "webgpu"}:
+            raise RuntimeError(f"Unsupported ASR_DEVICE: {backend}; expected cpu or webgpu")
+        threads = int(os.getenv("THREADS") or ("8" if backend == "cpu" else "4"))
         torch.set_num_threads(threads)
         model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-mixed-attn8"))
         if not (model_dir / "revision").is_file():
@@ -33,17 +35,21 @@ class Recognizer:
         precision = marker.read_text().strip() if marker.is_file() else "fp16"
         if precision not in ("fp16", "int8", "mixed-attn8"):
             raise RuntimeError(f"Unsupported encoder precision: {precision}")
-        ort.register_execution_provider_library("webgpu", webgpu.get_library_path())
-        device = next((d for d in ort.get_ep_devices() if d.ep_name == webgpu.get_ep_name()), None)
-        if device is None:
-            raise RuntimeError("Native WebGPU EP found no compatible device")
+        device = None
+        if backend == "webgpu":
+            import onnxruntime_ep_webgpu as webgpu
+
+            ort.register_execution_provider_library("webgpu", webgpu.get_library_path())
+            device = next((d for d in ort.get_ep_devices() if d.ep_name == webgpu.get_ep_name()), None)
+            if device is None:
+                raise RuntimeError("Native WebGPU EP found no compatible device")
 
         def create_session(path):
             options = ort.SessionOptions()
             options.intra_op_num_threads = threads
             options.inter_op_num_threads = 1
             options.log_severity_level = 3  # do not emit one warning per CPU shape op
-            if path.name == "rnnt_encoder.onnx":
+            if device is not None and path.name == "rnnt_encoder.onnx":
                 options.add_provider_for_devices([device], {"adapterIndex": "0"})
                 options.enable_profiling = True
                 options.profile_file_prefix = str(Path(profile_dir) / "encoder")
@@ -52,19 +58,27 @@ class Recognizer:
                     raise RuntimeError(f"Encoder did not activate {device.ep_name}")
                 session.disable_fallback()
                 return session
-            # One CPU graph handles the whole autoregressive loop, avoiding
-            # repeated GPU dispatches and CPU↔GPU transfers for each symbol.
-            return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+            # VAD and the whole autoregressive loop stay on CPU in both modes.
+            session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+            session.disable_fallback()
+            return session
 
         with tempfile.TemporaryDirectory() as profile_dir:
             self.sessions, self.config = load_onnx(model_dir, "rnnt", session_factory=create_session)
             self.preprocessor = hydra.utils.instantiate(self.config.preprocessor)
-            self._warm_encoder(device.ep_name, precision)
+            if device is None:
+                self._decode([torch.zeros(SAMPLE_RATE)])
+                logger.info(
+                    "Encoder warmup (%s): %s (%d threads); RNN-T advance and VAD on CPU",
+                    precision, self.sessions["encoder"].get_providers()[0], threads,
+                )
+            else:
+                self._warm_webgpu_encoder(device.ep_name, precision)
         self.vad_sessions, self.vad_config = load_onnx(model_dir, "vad", session_factory=create_session)
         self.vad_preprocessor = hydra.utils.instantiate(self.vad_config.preprocessor)
         self.vocabulary = Vocabulary(os.getenv("VOCABULARY_PATH", Path(__file__).with_name("vocabulary.json")))
 
-    def _warm_encoder(self, provider, precision):
+    def _warm_webgpu_encoder(self, provider, precision):
         self._decode([torch.zeros(SAMPLE_RATE)])
         path = Path(self.sessions["encoder"].end_profiling())
         ops = {}

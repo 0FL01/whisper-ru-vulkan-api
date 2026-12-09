@@ -1,6 +1,6 @@
 # Local ASR for OpenCode
 
-Single Docker service for Russian/English prompt dictation on Radeon RX 6700 XT.
+Single Docker service for Russian/English prompt dictation (CPU by default; optional Radeon RX 6700 XT).
 
 ## Map
 - `server.py` owns the HTTP wire contracts and serializes inference requests.
@@ -14,10 +14,10 @@ Single Docker service for Russian/English prompt dictation on Radeon RX 6700 XT.
 ## Invariants
 - Keep `127.0.0.1:8001`, existing endpoints and the legacy OpenAI model ID.
   Compose service `whisper-api` and public wire labels do not imply a Whisper backend.
-- One worker; sessions initialized once. Default `mixed-attn8` weight-only
-  encoder (INT8 attention/language/transition weights, INT4 elsewhere), FP16
-  activations, native `MatMulNBits` on WebGPU/RADV. CPU for RNN-T advance and VAD;
-  do not silently run quantized matmuls on CPU. INT8/FP16 rollback is in `README.md`.
+- One worker; sessions initialized once. Same `mixed-attn8` weight-only encoder
+  on CPU (8 threads, no `/dev/dri`) and opt-in WebGPU (`docker-compose.gpu.yml`).
+  WebGPU requires all 237 `MatMulNBits` on GPU; no automatic CPU fallback.
+  RNN-T advance and VAD always use CPU. See `README.md` for mode/profile switches.
 - Full-context ASR, `e2e` head, batch size 1, max 30 s per chunk.
   VAD defaults on in every transcription endpoint. `ru-en` is the dictation hint;
   use the deterministic vocabulary, no LLM postprocessing.
@@ -26,7 +26,7 @@ Single Docker service for Russian/English prompt dictation on Radeon RX 6700 XT.
 
 ## Verify
 - `docker compose build whisper-api prepare-model && docker compose run --rm prepare-model`
-- `docker compose run --rm whisper-api check-vulkan && docker compose up -d whisper-api`
+- `docker compose up -d whisper-api` (CPU); see `README.md` for the GPU check.
 - `bash .smoke/smoke.sh` and `scripts/measure-rtf audio/sample.wav` against the running service.
 - See `README.md` for API details, adapter selection and profiling.
 

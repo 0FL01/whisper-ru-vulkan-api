@@ -1,4 +1,6 @@
 #!/bin/sh
 set -eu
-check-vulkan
+if [ "${ASR_DEVICE:-cpu}" = webgpu ]; then
+    check-vulkan
+fi
 exec python /app/server.py

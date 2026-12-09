@@ -4,14 +4,14 @@
 Одна FastAPI-служба, [GigaAM Multilingual-v2 RNN-T](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2/tree/rnnt)
 (776 млн параметров), голова `e2e` (регистр и пунктуация). По умолчанию
 подсказка `ru-en` для смешанной речи и словарь технических терминов без LLM.
-Проверяемая цель: Fedora, Radeon RX 6700 XT (NAVI22), Mesa RADV/Vulkan.
+Основной режим: CPU. Проверено на Fedora с Ryzen 7 5700X; режим GPU —
+Radeon RX 6700 XT (NAVI22), Mesa RADV/Vulkan.
 
 ## Установка и запуск
 
 ```sh
 docker compose build whisper-api prepare-model
 docker compose run --rm prepare-model
-docker compose run --rm whisper-api check-vulkan
 docker compose up -d whisper-api
 docker compose logs -f whisper-api
 curl -fsS http://127.0.0.1:8001/health/upstream
@@ -30,21 +30,35 @@ curl -fsS http://127.0.0.1:8001/health/upstream
 ревизии без повторного скачивания и экспорта.
 Предыдущие локальные GGML-файлы остаются на диске, но больше не используются.
 
-Runtime читает модели с read-only volume. Сессии создаются один раз. Нативный
-WebGPU EP (ORT 1.32.0 + плагин 0.6.0) работает через Dawn/Vulkan; через RADV и
+Модели монтируются только для чтения, сессии создаются один раз. По умолчанию
+все сессии используют `CPUExecutionProvider` (8 потоков), контейнер не получает
+`/dev/dri` и не занимает VRAM. Число потоков можно изменить, например:
+`THREADS=4 docker compose up -d whisper-api`.
+
+### Включить или отключить GPU
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml run --rm whisper-api check-vulkan
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d whisper-api
+# Вернуться на CPU (тот же сервис, порт и артефакт модели):
+docker compose up -d whisper-api
+```
+
+GPU-override включает нативный WebGPU EP для энкодера (ORT 1.32.0 + плагин 0.6.0)
+через Dawn/Vulkan; число CPU-потоков по умолчанию — 4. Через RADV и
 `DRI_PRIME=1002:73df!` контейнер видит только целевой адаптер. При нескольких
 одинаковых GPU задайте конкретный PCI адрес, например `DRI_PRIME=pci-0000_2d_00_0!`.
-Если карта или GPU compute не подтверждаются при старте, служба не открывает API.
+Если в GPU-режиме карта или GPU compute не подтверждаются при старте,
+служба не открывает API и не переключается на CPU автоматически.
 
 Аудио декодируется один раз в mono 16 кГц. Готовые PCM s16le / WAV PCM16
 этого формата идут напрямую; для остальных форматов запускается один ffmpeg.
 VAD и ASR получают одну и ту же декодированную волну без повторного запуска
 ffmpeg. GigaAM VAD работает на CPU и выделяет участки речи; каждый участок до 30 с распознаётся в full-context, batch size 1.
-WebGPU читает упакованные INT8/INT4-веса напрямую; у энкодера остаются FP16
-активации. Для `mixed-attn8` прогрев должен исполнить все 237 `MatMulNBits`
-на GPU, иначе служба не стартует. Служебные операции энкодера могут
-выполняться на CPU. RNN-T advance-граф целиком на CPU, без переносов состояния
-между устройствами для каждого токена.
+В режиме GPU WebGPU читает упакованные INT8/INT4-веса напрямую; у энкодера
+остаются FP16-активации. Для `mixed-attn8` прогрев должен исполнить все 237
+`MatMulNBits` на GPU. Служебные операции энкодера могут выполняться на CPU.
+RNN-T advance-граф всегда на CPU, без переносов состояния для каждого токена.
 
 ## HTTP API
 
@@ -124,10 +138,32 @@ scripts/measure-rtf audio/sample.wav
 ```
 
 Бенчмарк (`curl`, `ffprobe` на хосте) показывает медиану пяти тёплых HTTP-запросов
-с ffmpeg и VAD, RTF и, если доступен AMD sysfs, VRAM всей карты и пиковую загрузку.
-`ASR_URL` перенаправляет утилиты на проверочный инстанс. Для диагностики размещения
-операций: `WEBGPU_PROFILE=/out/encoder.json docker compose up -d --force-recreate whisper-api`.
-Этот профиль содержит фактически исполненные ORT kernels на стартовом прогреве.
+с декодированием аудио и VAD, RTF и, если доступен AMD sysfs, VRAM всей карты
+и пиковую загрузку. `ASR_URL` перенаправляет утилиты на проверочный инстанс.
+Для диагностики размещения операций в GPU-режиме:
+
+```sh
+WEBGPU_PROFILE=/out/encoder.json docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --force-recreate whisper-api
+```
+
+Профиль содержит фактически исполненные ORT kernels на стартовом прогреве.
+
+### CPU и GPU на пути диктовки OpenCode
+
+Один и тот же `mixed-attn8`, семь тёплых запросов на вход в `/asr/raw`
+(PCM S16_LE, моно 16 кГц, VAD по умолчанию):
+
+| Запись | RX 6700 XT | Ryzen 7 5700X, 8 потоков |
+|---|---:|---:|
+| 2,00 с | 77 мс | 158 мс |
+| 4,81 с | 93 мс | 291 мс |
+| 11,29 с | 210 мс | 647 мс |
+
+После переключения резидентная VRAM процесса по AMD DRM снизилась с **639 MiB
+до 0**; использование VRAM всей карты в контрольном замере — с 1636 до 981 MiB
+(другие процессы тоже влияют на счётчик карты). Текст и таймкоды трёх записей совпали.
+
+### Предыдущие замеры квантования на GPU
 
 До оптимизации декодирования аудио на RX 6700 XT (запись 11,29 с, медиана
 пяти тёплых HTTP-запросов):
@@ -155,21 +191,23 @@ scripts/measure-rtf audio/sample.wav
 Квантование может изменить текст: на 650 с речи — 23 правки слов относительно
 INT8 на 1243 слова (не WER, ручной эталон не использовался).
 
-**Откат на чистый INT8** (больше VRAM, предыдущий профиль):
+### Смена профиля квантования на GPU
+
+**Чистый INT8** (больше VRAM, предыдущий профиль):
 
 ```sh
 docker compose run --rm -e MODEL_PRECISION=int8 prepare-model
-MODEL_DIR=/models/gigaam-multilingual-v2-rnnt-int8-a4 docker compose up -d whisper-api
+MODEL_DIR=/models/gigaam-multilingual-v2-rnnt-int8-a4 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d whisper-api
 ```
 
-**Откат на FP16**, если важнее скорость и хватает VRAM:
+**FP16**, если важнее скорость и хватает VRAM:
 
 ```sh
 docker compose run --rm -e MODEL_PRECISION=fp16 prepare-model
-MODEL_DIR=/models/gigaam-multilingual-v2-rnnt-fp16 docker compose up -d whisper-api
+MODEL_DIR=/models/gigaam-multilingual-v2-rnnt-fp16 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d whisper-api
 ```
 
-Обычный `docker compose up -d whisper-api` без `MODEL_DIR` вернёт `mixed-attn8`.
+Без `MODEL_DIR` используется `mixed-attn8` в обоих режимах.
 
 Остановка: `docker compose stop whisper-api`.
 
