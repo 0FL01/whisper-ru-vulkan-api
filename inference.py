@@ -33,7 +33,7 @@ class Recognizer:
     def __init__(self):
         threads = int(os.getenv("THREADS", "4"))
         torch.set_num_threads(threads)
-        model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-int8"))
+        model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-int8-a4"))
         if not (model_dir / "revision").is_file():
             raise RuntimeError(f"Model not prepared in {model_dir}; run prepare-model")
         marker = model_dir / "encoder_precision"

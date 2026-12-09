@@ -21,7 +21,7 @@ REVISION = "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8"
 
 
 FP16_DIR = Path("/models/gigaam-multilingual-v2-rnnt-fp16")
-INT8_DIR = Path("/models/gigaam-multilingual-v2-rnnt-int8")
+INT8_DIR = Path("/models/gigaam-multilingual-v2-rnnt-int8-a4")
 REQUIRED = (
     "rnnt.yaml", "rnnt_encoder.onnx", "rnnt_advance.onnx",
     "rnnt_e2e_tokenizer.model", "vad.yaml", "vad.onnx",
@@ -42,8 +42,9 @@ def quantize_encoder(encoder):
     logging.getLogger("onnxruntime.quantization.matmul_nbits_quantizer").setLevel(logging.WARNING)
     # Only quantize constant MatMul weights. QOperator lets WebGPU consume
     # packed weights directly, rather than materializing an FP16 weight copy.
+    # Level 4 also permits WebGPU's packed integer compute path (DP4A).
     quantizer = MatMulNBitsQuantizer(
-        str(encoder), bits=8, block_size=32, is_symmetric=True,
+        str(encoder), bits=8, block_size=32, is_symmetric=True, accuracy_level=4,
         op_types_to_quantize=("MatMul",),
     )
     quantizer.process()
