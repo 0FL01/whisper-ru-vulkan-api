@@ -33,9 +33,13 @@ class Recognizer:
     def __init__(self):
         threads = int(os.getenv("THREADS", "4"))
         torch.set_num_threads(threads)
-        model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-fp16"))
+        model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-int8"))
         if not (model_dir / "revision").is_file():
             raise RuntimeError(f"Model not prepared in {model_dir}; run prepare-model")
+        marker = model_dir / "encoder_precision"
+        precision = marker.read_text().strip() if marker.is_file() else "fp16"
+        if precision not in ("fp16", "int8"):
+            raise RuntimeError(f"Unsupported encoder precision: {precision}")
         ort.register_execution_provider_library("webgpu", webgpu.get_library_path())
         device = next((d for d in ort.get_ep_devices() if d.ep_name == webgpu.get_ep_name()), None)
         if device is None:
@@ -62,12 +66,12 @@ class Recognizer:
         with tempfile.TemporaryDirectory() as profile_dir:
             self.sessions, self.config = load_onnx(model_dir, "rnnt", session_factory=create_session)
             self.preprocessor = hydra.utils.instantiate(self.config.preprocessor)
-            self._warm_encoder(device.ep_name)
+            self._warm_encoder(device.ep_name, precision)
         self.vad_sessions, self.vad_config = load_onnx(model_dir, "vad", session_factory=create_session)
         self.vad_preprocessor = hydra.utils.instantiate(self.vad_config.preprocessor)
         self.vocabulary = Vocabulary(os.getenv("VOCABULARY_PATH", Path(__file__).with_name("vocabulary.json")))
 
-    def _warm_encoder(self, provider):
+    def _warm_encoder(self, provider, precision):
         self._decode([torch.zeros(SAMPLE_RATE)])
         path = Path(self.sessions["encoder"].end_profiling())
         ops = {}
@@ -77,11 +81,18 @@ class Recognizer:
                 key = (args["provider"], args["op_name"])
                 ops[key] = ops.get(key, 0) + 1
         gpu_compute = sum(count for (ep, op), count in ops.items() if ep == provider and op in {
-            "MatMul", "Gemm", "Attention", "MultiHeadAttention", "FusedMatMul", "Conv",
+            "MatMul", "MatMulNBits", "Gemm", "Attention", "MultiHeadAttention", "FusedMatMul", "Conv",
         })
         if not gpu_compute:
             raise RuntimeError(f"No encoder compute executed with {provider}")
-        logger.info("Encoder warmup: %s executed %d compute kernels; RNN-T advance and VAD on CPU", provider, gpu_compute)
+        quant_kernels = ops.get((provider, "MatMulNBits"), 0)
+        off_gpu = sum(count for (ep, op), count in ops.items() if op == "MatMulNBits" and ep != provider)
+        if precision == "int8" and (quant_kernels == 0 or off_gpu):
+            raise RuntimeError(f"INT8 encoder requires GPU MatMulNBits; GPU={quant_kernels}, other={off_gpu}")
+        logger.info(
+            "Encoder warmup (%s): %s executed %d compute kernels (%d MatMulNBits); RNN-T advance and VAD on CPU",
+            precision, provider, gpu_compute, quant_kernels,
+        )
         if output := os.getenv("WEBGPU_PROFILE"):
             Path(output).write_bytes(path.read_bytes())
 

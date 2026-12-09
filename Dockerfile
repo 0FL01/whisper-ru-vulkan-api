@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && pip install --no-deps https://github.com/salute-developers/GigaAM/archive/e9bbf2e773eedd217c6f0d3b89b9728c41332b7d.tar.gz
 
 FROM common AS model-prep
-RUN --mount=type=cache,target=/root/.cache/pip pip install transformers==4.57.6 safetensors
+RUN --mount=type=cache,target=/root/.cache/pip pip install transformers==4.57.6 safetensors onnx-ir==1.2.0
 COPY prepare_model.py /app/
 COPY scripts/prepare-model /usr/local/bin/
 CMD ["prepare-model"]

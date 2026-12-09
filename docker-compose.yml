@@ -11,7 +11,7 @@ services:
       - ./models:/models:ro
       - ./out:/out
     environment:
-      MODEL_DIR: ${MODEL_DIR:-/models/gigaam-multilingual-v2-rnnt-fp16}
+      MODEL_DIR: ${MODEL_DIR:-/models/gigaam-multilingual-v2-rnnt-int8}
       DRI_PRIME: "${DRI_PRIME:-1002:73df!}"
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/radeon_icd.json
       WEBGPU_PROFILE: "${WEBGPU_PROFILE:-}"

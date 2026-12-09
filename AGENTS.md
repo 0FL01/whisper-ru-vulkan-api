@@ -5,15 +5,16 @@ Single Docker service for Russian/English prompt dictation on Radeon RX 6700 XT.
 ## Map
 - `server.py` owns the HTTP wire contracts and serializes inference requests.
 - `inference.py` owns audio conversion, VAD and the official GigaAM ONNX wrapper.
-- `prepare_model.py` exports the pinned HF Multilingual-v2 RNN-T revision and VAD.
+- `prepare_model.py` exports the pinned HF Multilingual-v2 RNN-T, quantizes encoder weights, and exports VAD.
 - `vocabulary.json` maps recognizer spellings; `vocabulary.py` owns contextual rules.
   Verify ambiguous aliases with negative tests; never infer missing words or version digits.
 
 ## Invariants
 - Keep `127.0.0.1:8001`, existing endpoints and the legacy OpenAI model ID.
   Compose service `whisper-api` and public wire labels do not imply a Whisper backend.
-- One worker; sessions initialized once. Native WebGPU/RADV for the FP16 encoder,
-  CPU for the fused RNN-T decoding loop and VAD. Do not silently run CPU-only.
+- One worker; sessions initialized once. Default INT8 weight-only encoder, FP16
+  activations, native `MatMulNBits` on WebGPU/RADV. CPU for RNN-T advance and VAD;
+  do not silently run quantized matmuls on CPU. FP16 rollback is in `README.md`.
 - Full-context ASR, `e2e` head, batch size 1, max 30 s per chunk.
   VAD defaults on in every transcription endpoint. `ru-en` is the dictation hint;
   use the deterministic vocabulary, no LLM postprocessing.
