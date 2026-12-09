@@ -10,6 +10,7 @@ services:
     environment:
       MODEL_DIR: ${MODEL_DIR:-/models/gigaam-multilingual-v2-rnnt-mixed-attn8}
       ASR_DEVICE: cpu
+      ASR_CPU_PROFILE: "${ASR_CPU_PROFILE:-split}"
       THREADS: "${THREADS:-}"
     security_opt:
       - label=disable

@@ -27,7 +27,12 @@ class Recognizer:
         if backend not in {"cpu", "webgpu"}:
             raise RuntimeError(f"Unsupported ASR_DEVICE: {backend}; expected cpu or webgpu")
         threads = int(os.getenv("THREADS") or ("8" if backend == "cpu" else "4"))
-        torch.set_num_threads(threads)
+        cpu_profile = os.getenv("ASR_CPU_PROFILE", "split")
+        if backend == "cpu" and cpu_profile not in {"split", "stock"}:
+            raise RuntimeError(f"Unsupported ASR_CPU_PROFILE: {cpu_profile}; expected split or stock")
+        split_cpu = backend == "cpu" and cpu_profile == "split"
+        auxiliary_threads = min(threads, 2) if split_cpu else threads
+        torch.set_num_threads(auxiliary_threads)
         model_dir = Path(os.getenv("MODEL_DIR", "/models/gigaam-multilingual-v2-rnnt-mixed-attn8"))
         if not (model_dir / "revision").is_file():
             raise RuntimeError(f"Model not prepared in {model_dir}; run prepare-model")
@@ -46,10 +51,17 @@ class Recognizer:
 
         def create_session(path):
             options = ort.SessionOptions()
-            options.intra_op_num_threads = threads
+            is_encoder = path.name == "rnnt_encoder.onnx"
+            options.intra_op_num_threads = threads if is_encoder else auxiliary_threads
+            if split_cpu:
+                # Keep the encoder's full pool, but stop idle spins between
+                # Run() calls and avoid competing pools for the lighter graphs.
+                options.add_session_config_entry("session.force_spinning_stop", "1")
+                if not is_encoder:
+                    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
             options.inter_op_num_threads = 1
             options.log_severity_level = 3  # do not emit one warning per CPU shape op
-            if device is not None and path.name == "rnnt_encoder.onnx":
+            if device is not None and is_encoder:
                 options.add_provider_for_devices([device], {"adapterIndex": "0"})
                 options.enable_profiling = True
                 options.profile_file_prefix = str(Path(profile_dir) / "encoder")
@@ -69,8 +81,8 @@ class Recognizer:
             if device is None:
                 self._decode([torch.zeros(SAMPLE_RATE)])
                 logger.info(
-                    "Encoder warmup (%s): %s (%d threads); RNN-T advance and VAD on CPU",
-                    precision, self.sessions["encoder"].get_providers()[0], threads,
+                    "Encoder warmup (%s): %s (%d encoder / %d auxiliary threads, profile=%s)",
+                    precision, self.sessions["encoder"].get_providers()[0], threads, auxiliary_threads, cpu_profile,
                 )
             else:
                 self._warm_webgpu_encoder(device.ep_name, precision)

@@ -2,5 +2,8 @@
 set -eu
 if [ "${ASR_DEVICE:-cpu}" = webgpu ]; then
     check-vulkan
+elif [ "${ASR_DEVICE:-cpu}" = cpu ] && [ "${ASR_CPU_PROFILE:-split}" = split ]; then
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 fi
 exec python /app/server.py

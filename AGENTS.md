@@ -15,9 +15,11 @@ Single Docker service for Russian/English prompt dictation (CPU by default; opti
 - Keep `127.0.0.1:8001`, existing endpoints and the legacy OpenAI model ID.
   Compose service `whisper-api` and public wire labels do not imply a Whisper backend.
 - One worker; sessions initialized once. Same `mixed-attn8` weight-only encoder
-  on CPU (8 threads, no `/dev/dri`) and opt-in WebGPU (`docker-compose.gpu.yml`).
-  WebGPU requires all 237 `MatMulNBits` on GPU; no automatic CPU fallback.
-  RNN-T advance and VAD always use CPU. See `README.md` for mode/profile switches.
+  on CPU (`split`: 8 encoder threads, up to 2 auxiliary, no `/dev/dri`) and
+  opt-in WebGPU (`docker-compose.gpu.yml`). `ASR_CPU_PROFILE=stock` rolls back
+  CPU scheduling only. WebGPU requires all 237 `MatMulNBits` on GPU.
+  No automatic CPU fallback. RNN-T advance and VAD always use CPU. See
+  `README.md` for mode/profile switches.
 - Full-context ASR, `e2e` head, batch size 1, max 30 s per chunk.
   VAD defaults on in every transcription endpoint. `ru-en` is the dictation hint;
   use the deterministic vocabulary, no LLM postprocessing.
